@@ -9,11 +9,14 @@ import type {
   ThinkingBudgets,
   Transport,
 } from "@openclaw/llm-core";
+import { AgentDurabilityError } from "./agent-durability.js";
 import { runAgentLoop } from "./agent-loop.js";
 import { TranscriptNotContinuableError } from "./errors.js";
 import {
   attachInternalSyncSteeringGetter,
   getInternalBeforeRequest,
+  getInternalAgentDurability,
+  setInternalAgentDurability,
   getInternalToolRepeatPolicy,
   getInternalToolTurnCompletion,
   setInternalBeforeRequest,
@@ -419,9 +422,17 @@ export class Agent {
     await this.runPromptMessages([]);
   }
 
+  /** Resume a saved native execution boundary, without inventing a new user input. */
+  async resume(): Promise<void> {
+    if (!getInternalAgentDurability(this)) {
+      throw new Error("Agent resume requires an execution journal");
+    }
+    await this.runPromptMessages([], { resume: true });
+  }
+
   private async runPromptMessages(
     messages: AgentMessage[],
-    options: { skipInitialSteeringPoll?: boolean } = {},
+    options: { skipInitialSteeringPoll?: boolean; resume?: boolean } = {},
   ): Promise<void> {
     if (this.activeRun) {
       throw new Error("Agent is already processing.");
@@ -458,9 +469,10 @@ export class Agent {
         signal,
         this.streamFn,
         this.runtime,
+        options.resume,
       );
     } catch (error) {
-      if (this.runtime?.isLocalError?.(error)) {
+      if (isDurabilityFailure(error) || this.runtime?.isLocalError?.(error)) {
         throw error;
       }
       const aborted = abortController.signal.aborted;
@@ -552,6 +564,7 @@ export class Agent {
         this.followUpQueue.consumeCancellation(message),
     };
     providerToolResultObserver.copy(this, config);
+    setInternalAgentDurability(config, getInternalAgentDurability(this));
     const beforeRequest = getInternalBeforeRequest(this);
     if (beforeRequest) {
       setInternalBeforeRequest(config, async (signal) => {
@@ -656,4 +669,11 @@ export class Agent {
       }
     }
   }
+}
+
+function isDurabilityFailure(error: unknown): boolean {
+  return (
+    error instanceof AgentDurabilityError ||
+    (error instanceof AggregateError && error.errors.some(isDurabilityFailure))
+  );
 }

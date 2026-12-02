@@ -125,6 +125,7 @@ export const createAutoCompactionSettings = (
 type TestSessionOptions = Partial<
   Pick<
     CreateAgentSessionOptions,
+    | "nativeDurability"
     | "systemPrompt"
     | "model"
     | "thinkingLevel"

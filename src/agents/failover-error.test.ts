@@ -606,6 +606,15 @@ describe("buildFailoverRemediationHint", () => {
 });
 
 describe("isNonProviderRuntimeCoordinationError", () => {
+  it("does not rotate providers after a native execution checkpoint fails", () => {
+    const failure = Object.assign(new Error("Could not commit the agent execution checkpoint"), {
+      name: "AgentDurabilityError",
+    });
+    expectCoordination(failure);
+    expect(isNonProviderRuntimeCoordinationError(new Error("wrapper", { cause: failure }))).toBe(
+      true,
+    );
+  });
   it("keeps native PostgreSQL cancellation out of provider fallback after actor projection", () => {
     const native = decodePostgresError({
       name: "error",

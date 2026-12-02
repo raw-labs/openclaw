@@ -11,7 +11,10 @@ import { isOpenClawSystemUpdateMessage } from "../../internal-runtime-context.js
 import type { Agent, AgentMessage } from "../../runtime/index.js";
 import type { NextUserMessagePersistence } from "../../session-tool-result-guard.js";
 import { buildSessionsYieldContextMessage } from "../../sessions-yield-context.js";
-import { agentSessionQueuePromptContext } from "../../sessions/agent-session-prompting.js";
+import {
+  agentSessionQueuePromptContext,
+  agentSessionResumeDurable,
+} from "../../sessions/agent-session-prompting.js";
 import type { CompactionRequestBudget } from "../../sessions/compaction/preparation.types.js";
 import { attachPromptCompactionRequestBudget } from "../../sessions/compaction/request-budget.js";
 import type { FixedRequestTokenPressure } from "../../sessions/context-token-pressure.js";
@@ -50,6 +53,7 @@ type PromptSubmissionSession = {
   messages: AgentMessage[];
   readonly isCompacting: boolean;
   [agentSessionQueuePromptContext]: AgentSession[typeof agentSessionQueuePromptContext];
+  [agentSessionResumeDurable]?: AgentSession[typeof agentSessionResumeDurable];
   agent: {
     state: { messages: AgentMessage[] };
     streamFn: StreamFn;
@@ -78,6 +82,7 @@ export async function submitEmbeddedAttemptPrompt(input: {
     | "userTurnTranscriptRecorder"
     | "inputAlreadyDelivered"
     | "abortSignal"
+    | "inputProvenance"
   >;
   registration?: ActiveEmbeddedRunAttachment;
   activeSession: PromptSubmissionSession;
@@ -372,6 +377,17 @@ export async function submitEmbeddedAttemptPrompt(input: {
             persistedUserIdempotencyKey,
           });
     try {
+      const resume = activeSession[agentSessionResumeDurable];
+      const recovery = attempt.inputProvenance;
+      if (
+        recovery?.kind === "internal_system" &&
+        recovery.sourceTool === "restart" &&
+        recovery.runId &&
+        resume &&
+        (await resume.call(activeSession))
+      ) {
+        return;
+      }
       await input.promptActiveSession(submittedPrompt, promptOptions);
     } finally {
       cleanupRuntimeContextMessage();

@@ -1,5 +1,10 @@
 import type { AssistantMessage, ToolResultMessage } from "@openclaw/llm-core";
 import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
+import {
+  AgentDurableCursor,
+  type InternalAgentCheckpoint,
+  sameDurableAssistant,
+} from "./agent-durability.js";
 import { guardToolRepeatBatch } from "./agent-loop-repeat-batch.js";
 import * as runTools from "./agent-loop-run-tools.js";
 import {
@@ -29,7 +34,13 @@ import {
 } from "./agent-stream-response.js";
 import { TranscriptNotContinuableError } from "./errors.js";
 import {
+  classifyToolUseResultPairing,
+  isSyntheticMissingToolResult,
+} from "./harness/session/tool-result-pairing.js";
+import { uuidv7 } from "./harness/session/uuid.js";
+import {
   getInternalBeforeRequest,
+  getInternalAgentDurability,
   getInternalToolTurnInputScope,
   getInternalSteeringQueueObserver,
   type InternalBeforeRequestHook,
@@ -88,11 +99,37 @@ export async function runAgentLoop(
   prompts: AgentMessage[],
   context: AgentContext,
   config: AgentLoopConfig,
-  emit: AgentEventSink,
+  sink: AgentEventSink,
   signal?: AbortSignal,
   streamFn?: StreamFn,
   runtime?: AgentCoreStreamRuntimeDeps,
+  resume = false,
 ): Promise<AgentMessage[]> {
+  const journal = getInternalAgentDurability(config);
+  const durability = journal ? new AgentDurableCursor(journal) : undefined;
+  const saved = resume ? await durability?.load() : undefined;
+  if (resume && !saved) {
+    throw new Error("No agent execution checkpoint to resume");
+  }
+  let emit = sink;
+  const originalEmit = sink;
+  if (durability) {
+    emit = async (event) => {
+      const preserve =
+        signal?.aborted &&
+        (isTurnHandoffAbort(signal) || journal?.preserveOnAbort?.(signal.reason) === true);
+      if (!preserve && event.type === "message_end" && event.message.role === "assistant") {
+        if (!event.message.responseId?.trim() && !event.message.turnId?.trim()) {
+          event.message.turnId = uuidv7();
+        }
+        await durability.response(event.message);
+      }
+      await originalEmit(event);
+      if (!preserve && event.type === "agent_end") {
+        await durability.complete();
+      }
+    };
+  }
   const newMessages: AgentMessage[] = [];
   const repeatState = config.toolRepeatState ?? createToolRepeatState();
   const state = { context: { ...context, messages: [...context.messages] } };
@@ -100,6 +137,15 @@ export async function runAgentLoop(
   const inputPrompts = prompts.filter((message) => !isOpenClawSystemUpdateMessage(message));
   await emit({ type: "agent_start" });
   await emit({ type: "turn_start" });
+  if (saved?.phase === "complete") {
+    const answer = saved.answer;
+    if (answer && !state.context.messages.some((item) => sameDurableAssistant(item, answer))) {
+      await originalEmit({ type: "message_start", message: answer });
+      await originalEmit({ type: "message_end", message: answer });
+    }
+    await emit({ type: "agent_end", messages: saved.answer ? [saved.answer] : [] });
+    return [];
+  }
   await commitInputMessages(inputPrompts, state.context, config, emit, newMessages, () =>
     resetToolRepeatState(repeatState),
   );
@@ -119,6 +165,19 @@ export async function runAgentLoop(
     runtime,
     promptContext,
     getInternalBeforeRequest(config),
+    durability,
+    saved
+      ? await recoverDurableRound(
+          saved,
+          state.context,
+          config,
+          emit,
+          newMessages,
+          signal,
+          durability,
+          runtime,
+        )
+      : undefined,
   );
 }
 
@@ -141,6 +200,124 @@ export async function runAgentLoopContinue(
   return runAgentLoop([], context, config, emit, signal, streamFn, runtime);
 }
 
+type RecoveredDurableRound = { message: AssistantMessage; batches: ExecutedToolCallBatch[] };
+
+/** Recover known receipts and uncertain effects before issuing another provider request. */
+async function recoverDurableRound(
+  checkpoint: Exclude<InternalAgentCheckpoint, { phase: "complete" }>,
+  context: AgentContext,
+  config: AgentLoopConfig,
+  emit: AgentEventSink,
+  newMessages: AgentMessage[],
+  signal?: AbortSignal,
+  durability?: AgentDurableCursor,
+  runtime?: AgentCoreStreamRuntimeDeps,
+): Promise<RecoveredDurableRound | undefined> {
+  const batches: ExecutedToolCallBatch[] = [];
+  let message: AssistantMessage | undefined;
+  const plan: ToolPlanState = { executionStarted: false };
+  for (const saved of checkpoint.batches) {
+    message = saved.assistant;
+    let index = context.messages.findLastIndex((item) =>
+      sameDurableAssistant(item, saved.assistant),
+    );
+    if (index < 0) {
+      await emit({ type: "message_start", message });
+      await emit({ type: "message_end", message });
+      index = context.messages.push(message) - 1;
+      newMessages.push(message);
+    }
+    const calls = message.content.filter((part): part is AgentToolCall => part.type === "toolCall");
+    // History repair is a provider-pairing projection, not evidence that an effect ran.
+    // Use the canonical occurrence owner so reused IDs in later responses cannot
+    // settle this response's calls. It also handles displaced async result rows.
+    const frame = classifyToolUseResultPairing(context.messages).find(
+      (item) => item.startIndex === index,
+    );
+    const receipts =
+      frame?.occurrences.flatMap((occurrence) =>
+        occurrence.result && !isSyntheticMissingToolResult(occurrence.result)
+          ? [occurrence.result]
+          : [],
+      ) ?? [];
+    if (frame) {
+      context.messages = context.messages.filter(
+        (item, position) =>
+          !(
+            position > frame.startIndex &&
+            position < frame.endIndex &&
+            item.role === "toolResult" &&
+            isSyntheticMissingToolResult(item) &&
+            calls.some((call) => call.id === item.toolCallId)
+          ),
+      );
+    }
+    const terminalToolCallIds = receipts
+      .filter((result) => saved.terminal.includes(result.toolCallId))
+      .map((result) => result.toolCallId);
+    const pending: AgentToolCall[] = [];
+    for (const call of calls) {
+      if (receipts.some((result) => result.toolCallId === call.id)) {
+        continue;
+      }
+      if (!saved.started.includes(call.id)) {
+        pending.push(call);
+        continue;
+      }
+      const result = await emitToolResultMessage(
+        {
+          toolCall: call,
+          isError: true,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `Tool ${call.name} was interrupted by a restart and may have partially run. It was not repeated.`,
+              },
+            ],
+            details: { status: "interrupted", reason: "restart", outcome: "unknown" },
+          },
+        },
+        emit,
+      );
+      context.messages.push(result);
+      newMessages.push(result);
+      receipts.push(result);
+    }
+    if (receipts.length > 0) {
+      batches.push({
+        messages: receipts,
+        terminalToolCallIds,
+        terminate: terminalToolCallIds.length === receipts.length,
+        steeringMessages: [],
+      });
+    }
+    if (pending.length > 0) {
+      const resumed = await executeToolCalls(
+        context,
+        message,
+        config,
+        signal,
+        emit,
+        config.toolRepeatState ?? createToolRepeatState(),
+        plan,
+        pending,
+        undefined,
+        receipts.length > 0,
+        runtime?.isLocalError,
+        durability,
+      );
+      context.messages.push(...resumed.messages);
+      newMessages.push(...resumed.messages);
+      batches.push(resumed);
+      if (resumed.fatal) {
+        throw resumed.fatal.error;
+      }
+    }
+  }
+  return message ? { message, batches } : undefined;
+}
+
 /**
  * Own one replaceable context slot so this async frame does not retain earlier
  * contexts after a next-turn hook replaces them.
@@ -155,7 +332,10 @@ async function runLoop(
   runtime?: AgentCoreStreamRuntimeDeps,
   initialPromptContext: AgentMessage[] = [],
   beforeRequest?: InternalBeforeRequestHook,
+  durability?: AgentDurableCursor,
+  initialRecovered?: RecoveredDurableRound,
 ): Promise<AgentMessage[]> {
+  let recovered = initialRecovered;
   let config = initialConfig;
   let promptContext = initialPromptContext;
   let firstTurn = true;
@@ -233,78 +413,94 @@ async function runLoop(
         return newMessages;
       }
 
-      if (prepareContinuation) {
-        const prepare = prepareContinuation;
-        const update = runTools.keepLoaded(await prepare(state.context), state.context);
-        state.context = {
-          ...state.context,
-          systemPrompt: update.systemPrompt,
-          tools: update.tools,
-        };
-        if (await stopIfAborted()) {
-          return newMessages;
+      if (!recovered) {
+        if (prepareContinuation) {
+          const prepare = prepareContinuation;
+          const update = runTools.keepLoaded(await prepare(state.context), state.context);
+          state.context = {
+            ...state.context,
+            systemPrompt: update.systemPrompt,
+            tools: update.tools,
+          };
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        if (beforeRequest) {
+          const requestMessages = await beforeRequest(signal);
+          if (requestMessages?.length) {
+            state.context.messages.push(...requestMessages);
+            newMessages.push(...requestMessages);
+          }
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        // Preparation can admit input after the previous checkpoint. Keep one drained
+        // batch per request so one-at-a-time steering retains its delivery order.
+        if (!injectedMessage) {
+          const steering = getSteeringAtCheckpoint(config);
+          pendingMessages = Array.isArray(steering) ? steering : await steering;
+          await commitPendingMessages();
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        const queuedContext =
+          getInternalSteeringQueueObserver(config.getSteeringMessages)?.drainContext?.() ?? [];
+        if (promptContext.length > 0 || queuedContext.length > 0) {
+          pendingMessages = [...promptContext, ...queuedContext];
+          promptContext = [];
+          await commitPendingMessages();
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
         }
       }
-
-      if (beforeRequest) {
-        const requestMessages = await beforeRequest(signal);
-        if (requestMessages?.length) {
-          state.context.messages.push(...requestMessages);
-          newMessages.push(...requestMessages);
-        }
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
-      // Preparation can admit input after the previous checkpoint. Keep one drained
-      // batch per request so one-at-a-time steering retains its delivery order.
-      if (!injectedMessage) {
-        const steering = getSteeringAtCheckpoint(config);
-        pendingMessages = Array.isArray(steering) ? steering : await steering;
-        await commitPendingMessages();
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
-      const queuedContext =
-        getInternalSteeringQueueObserver(config.getSteeringMessages)?.drainContext?.() ?? [];
-      if (promptContext.length > 0 || queuedContext.length > 0) {
-        pendingMessages = [...promptContext, ...queuedContext];
-        promptContext = [];
-        await commitPendingMessages();
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
       const toolPlan: ToolPlanState = { executionStarted: false };
       const streamedSteering = createStreamedSteeringConfig(config);
-      const streamed = await streamAgentResponse(
-        state.context,
-        turnTaint.streamConfig(config),
-        signal,
-        emit,
-        newMessages,
-        (assistantMessage, toolCalls, executionSignal, toolEmit, scheduling) =>
-          executeToolCalls(
+      if (!recovered) {
+        await durability?.request();
+      }
+      const streamed = recovered
+        ? {
+            ...recovered,
+            executedIds: new Set(
+              recovered.batches.flatMap((batch) =>
+                batch.messages.map((message) => message.toolCallId),
+              ),
+            ),
+            continuationRequired: false,
+          }
+        : await streamAgentResponse(
             state.context,
-            assistantMessage,
-            streamedSteering.config,
-            executionSignal,
-            toolEmit,
-            toolRepeatState,
-            toolPlan,
-            toolCalls,
-            scheduling,
-            scheduling.hasUnobservedAsyncToolResults,
-            runtime?.isLocalError,
-          ),
-        turnTaint.markAssistant,
-        streamFn,
-        runtime,
-      );
+            turnTaint.streamConfig(config),
+            signal,
+            emit,
+            newMessages,
+            (assistantMessage, toolCalls, executionSignal, toolEmit, scheduling) =>
+              executeToolCalls(
+                state.context,
+                assistantMessage,
+                streamedSteering.config,
+                executionSignal,
+                toolEmit,
+                toolRepeatState,
+                toolPlan,
+                toolCalls,
+                scheduling,
+                scheduling.hasUnobservedAsyncToolResults,
+                runtime?.isLocalError,
+                durability,
+              ),
+            turnTaint.markAssistant,
+            streamFn,
+            runtime,
+          );
+      recovered = undefined;
       const { message } = streamed;
 
       const providerFailed = message.stopReason === "error" || message.stopReason === "aborted";
@@ -330,6 +526,7 @@ async function runLoop(
               undefined,
               streamed.executedIds.size > 0,
               runtime?.isLocalError,
+              durability,
             )
           : undefined;
       const batches = [...streamed.batches, ...(terminalToolBatch ? [terminalToolBatch] : [])];
@@ -479,6 +676,7 @@ async function executeToolCalls(
   scheduling?: AsyncToolBatchScheduling,
   hasUnobservedAsyncToolResults = false,
   isLocalError?: AgentCoreStreamRuntimeDeps["isLocalError"],
+  durability?: AgentDurableCursor,
 ): Promise<ExecutedToolCallBatch> {
   if (config.completesToolTurn) {
     const inputScope = getInternalToolTurnInputScope(config.completesToolTurn);
@@ -492,6 +690,7 @@ async function executeToolCalls(
     config,
     signal,
     emit,
+    durability,
     resolved: new Map(),
     onParallelStarted: scheduling?.onParallelStarted,
     onTerminalLoop: scheduling?.onTerminalLoop,
@@ -544,6 +743,7 @@ export type ToolBatchContext = {
   onTerminalLoop?: () => void;
   hasUnobservedAsyncToolResults: boolean;
   toolPlan: ToolPlanState;
+  durability?: AgentDurableCursor;
   waitForPrevious?: () => Promise<void>;
   isLocalError?: AgentCoreStreamRuntimeDeps["isLocalError"];
 };
@@ -774,6 +974,14 @@ async function prepareToolCallEntry(
     batch.isLocalError,
     batch.config.toolInterruptions,
   );
+  if (execution.kind === "ready" && batch.durability) {
+    const durability = batch.durability;
+    const execute = execution.execute;
+    execution.execute = async (onStart) => {
+      await durability.intent(batch.assistantMessage, toolCall.id);
+      return execute(onStart);
+    };
+  }
   return execution.kind === "immediate"
     ? await finalizeExecutedToolCall(batch, preparation, execution.outcome, preparation.args)
     : { ...preparation, execution };

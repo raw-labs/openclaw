@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { AgentDurabilityError } from "../../../packages/agent-core/src/agent-durability.js";
+import { getInternalAgentDurability } from "../../../packages/agent-core/src/internal-hooks.js";
 import {
   enqueueMessageInjection,
   MessageInjectionAcceptedUnconfirmedError,
@@ -63,6 +65,11 @@ export const agentSessionSetPromptPreparation: unique symbol = Symbol.for(
   "openclaw.agent-session.set-prompt-preparation",
 );
 
+/** Host-only restart continuation; never selected by parsing model-visible prompt text. */
+export const agentSessionResumeDurable: unique symbol = Symbol.for(
+  "openclaw.agent-session.resume-durable",
+);
+
 /** @internal Queue prompt-owned context with cleanup for preflight exits. */
 export const agentSessionQueuePromptContext: unique symbol = Symbol.for(
   "openclaw.agent-session.queue-prompt-context",
@@ -113,7 +120,29 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
     super.dispose();
   }
 
-  private async runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+  async [agentSessionResumeDurable](): Promise<boolean> {
+    const journal = getInternalAgentDurability(this.agent);
+    let checkpoint;
+    try {
+      checkpoint = await journal?.load();
+    } catch (error) {
+      throw new AgentDurabilityError(error);
+    }
+    if (!checkpoint) {
+      return false;
+    }
+    if (!this.model) {
+      throw new Error(formatNoModelSelectedMessage());
+    }
+    this.agent.state.systemPrompt = this.baseSystemPrompt;
+    await this.runAgentPrompt([], () => this.agent.resume());
+    return true;
+  }
+
+  private async runAgentPrompt(
+    messages: AgentMessage | AgentMessage[],
+    start = () => this.agent.prompt(messages),
+  ): Promise<void> {
     if (this.logicalPromptActive) {
       throw new Error(
         "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
@@ -124,7 +153,7 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
     this.logicalPromptActive = true;
     let endedForTurnHandoff = false;
     try {
-      await this.runPreparedAgentLoop(() => this.agent.prompt(messages));
+      await this.runPreparedAgentLoop(start);
       while (true) {
         const action = await this.handlePostAgentRun();
         if (action !== "continue") {
