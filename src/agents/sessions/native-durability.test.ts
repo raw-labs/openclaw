@@ -2,10 +2,7 @@ import { stat } from "node:fs/promises";
 import { Type } from "typebox";
 import { assert, expect, it, vi } from "vitest";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
-import {
-  createNativeDurabilityJournal,
-  NATIVE_DURABILITY_CUSTOM_TYPE,
-} from "../../config/sessions/native-execution-checkpoint.js";
+import { createNativeDurabilityJournal } from "../../config/sessions/native-execution-checkpoint.js";
 import { resolveSessionTranscriptDatabasePath } from "../../config/sessions/session-accessor.transcript-target.js";
 import { createStubTool } from "../test-helpers/agent-tool-stubs.js";
 import {
@@ -20,6 +17,8 @@ import { agentSessionResumeDurable } from "./agent-session-prompting.js";
 import { withSessionState } from "./session-manager-fixtures.test-support.js";
 import { withSelectedTranscriptReader } from "./session-manager-reader.test-support.js";
 import { SessionManager } from "./session-manager.js";
+
+const NATIVE_DURABILITY_CUSTOM_TYPE = "openclaw.native-harness-checkpoint";
 
 registerAgentSessionLoopTestLifecycle();
 

@@ -7,7 +7,7 @@ import type { SessionManager } from "../../agents/sessions/session-manager.js";
 import { sameSessionTranscriptTargetBinding } from "./transcript-target-binding.js";
 import { SessionTranscriptWriterClaimReboundError } from "./transcript-write-context.js";
 
-export const NATIVE_DURABILITY_CUSTOM_TYPE = "openclaw.native-harness-checkpoint";
+const NATIVE_DURABILITY_CUSTOM_TYPE = "openclaw.native-harness-checkpoint";
 
 /** Transcript owner binds checkpoint envelopes to the writer and original run.
  * Agent callers consume the journal, rather than compare transcript identities. */

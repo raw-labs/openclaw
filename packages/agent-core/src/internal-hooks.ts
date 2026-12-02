@@ -7,11 +7,7 @@ import type {
   ToolResultContentSource,
 } from "./types.js";
 
-export type {
-  InternalAgentCheckpoint,
-  InternalAgentToolCheckpoint,
-  InternalAgentDurability,
-} from "./agent-durability.js";
+export type { InternalAgentDurability } from "./agent-durability.js";
 
 type InternalToolRepeatPolicy = {
   enabled: boolean;

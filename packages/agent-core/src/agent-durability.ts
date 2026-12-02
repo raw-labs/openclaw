@@ -3,7 +3,7 @@ import { resolveAgentAssistantTurnId } from "./tool-execution-context.js";
 import type { AgentMessage } from "./types.js";
 
 /** Only the current response is retained; committed history remains transcript-owned. */
-export type InternalAgentToolCheckpoint = {
+type InternalAgentToolCheckpoint = {
   assistant: AssistantMessage;
   started: string[];
   terminal: string[];
