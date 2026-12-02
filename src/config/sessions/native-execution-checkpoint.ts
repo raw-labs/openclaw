@@ -1,15 +1,16 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { parseInternalAgentCheckpoint } from "../../../packages/agent-core/src/agent-durability.js";
 import type { InternalAgentDurability } from "../../../packages/agent-core/src/internal-hooks.js";
-import { sameSessionTranscriptTargetBinding } from "../../config/sessions/transcript-target-binding.js";
-import { SessionTranscriptWriterClaimReboundError } from "../../config/sessions/transcript-write-context.js";
-import { isAgentRunRestartAbortReason } from "../run-termination.js";
-import { sessionManagerReadTranscriptBranch } from "./session-manager-view-types.js";
-import type { SessionManager } from "./session-manager.js";
+import { isAgentRunRestartAbortReason } from "../../agents/run-termination.js";
+import { sessionManagerReadTranscriptBranch } from "../../agents/sessions/session-manager-view-types.js";
+import type { SessionManager } from "../../agents/sessions/session-manager.js";
+import { sameSessionTranscriptTargetBinding } from "./transcript-target-binding.js";
+import { SessionTranscriptWriterClaimReboundError } from "./transcript-write-context.js";
 
 export const NATIVE_DURABILITY_CUSTOM_TYPE = "openclaw.native-harness-checkpoint";
 
-/** Use the transcript's existing SQLite writer, generation and deletion lifecycle. */
+/** Transcript owner binds checkpoint envelopes to the writer and original run.
+ * Agent callers consume the journal, rather than compare transcript identities. */
 export function createNativeDurabilityJournal(
   manager: SessionManager,
   run: { runId: string; recoverRunId?: string },

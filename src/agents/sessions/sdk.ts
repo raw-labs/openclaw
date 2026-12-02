@@ -5,6 +5,7 @@ import {
   setInternalAgentDurability,
   setInternalToolRepeatPolicy,
 } from "../../../packages/agent-core/src/internal-hooks.js";
+import { createNativeDurabilityJournal } from "../../config/sessions/native-execution-checkpoint.js";
 import { sameSessionTranscriptTargetBinding } from "../../config/sessions/transcript-target-binding.js";
 import type { SessionMetadataCommit } from "../../config/sessions/transcript-write-context-store.js";
 import {
@@ -26,7 +27,6 @@ import type { AgentSessionConfig } from "./agent-session-types.js";
 import { AgentSession } from "./agent-session.js";
 import type { ExtensionRunner } from "./extensions/index.js";
 import { convertToLlmWithBlockImages } from "./messages.js";
-import { createNativeDurabilityJournal } from "./native-durability.js";
 import { sessionManagerReadInitialContext } from "./session-manager-current-turn.js";
 import { SessionMetadataCommittedError } from "./session-manager-metadata-error.js";
 import { sessionManagerAppendInitialMetadata } from "./session-manager-metadata.js";
@@ -37,7 +37,7 @@ export interface CreateAgentSessionOptions extends Omit<
   AgentSessionConfig,
   "agent" | "cwd" | "extensionRunnerRef" | "allowedToolNames"
 > {
-  /** Private experiment; persistent native sessions only, never incognito. */
+  /** Opt-in native tool-batch recovery; persistent sessions only, never incognito. */
   nativeDurability?: { runId: string; recoverRunId?: string };
   /** Host repeat-guard policy from `tools.loopDetection`; omitted means enabled. */
   toolRepeatPolicy?: Parameters<typeof setInternalToolRepeatPolicy>[1];

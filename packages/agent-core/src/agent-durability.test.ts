@@ -62,7 +62,10 @@ describe("native agent execution checkpoints", () => {
   it("awaits durable intent before admitting a real tool and retains the terminal answer", async () => {
     const intent = createDeferred();
     const release = createDeferred();
-    const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "effect" }] }));
+    const execute = vi.fn(async () => ({
+      content: [{ type: "text" as const, text: "effect" }],
+      details: {},
+    }));
     const { agent } = captureAgent([{ ...makeTool("effect"), execute }]);
     const state = journal();
     setInternalAgentDurability(agent, {
@@ -194,6 +197,46 @@ describe("native agent execution checkpoints", () => {
     });
   });
 
+  it("does not repeat recovered effects when recovery itself stops at the next request", async () => {
+    const assistant = { ...makeAssistantMessage([makeCall("pending")]), turnId: "first-crash" };
+    const state = journal({
+      version: 1,
+      phase: "tools",
+      batches: [{ assistant, started: [], terminal: [] }],
+    });
+    const executed: string[] = [];
+    const crash = new Error("request interrupted during recovery");
+    const { agent: first } = captureAgent([makeTool("pending", executed)], {
+      initialState: { messages: [user(), assistant] },
+      streamFn: () => {
+        throw crash;
+      },
+      runtime: {
+        streamSimple: vi.fn(),
+        isLocalError: (error) => error === crash,
+      },
+    });
+    setInternalAgentDurability(first, state);
+    await expect(first.resume()).rejects.toBe(crash);
+    expect(state.checkpoint?.phase).toBe("request");
+    const { agent: second, requests } = captureAgent(
+      [makeTool("pending", executed)],
+      { initialState: { messages: structuredClone(first.state.messages) } },
+      [[{ type: "text", text: "finished after second recovery" }]],
+    );
+    setInternalAgentDurability(second, state);
+    await second.resume();
+    expect(executed).toEqual(["pending"]);
+    expect(requests[0]).toContainEqual(
+      expect.objectContaining({
+        role: "toolResult",
+        toolCallId: "pending",
+        isError: false,
+      }),
+    );
+    expect(state.checkpoint?.phase).toBe("complete");
+  });
+
   it("reprojects a saved terminal response without asking the model again", async () => {
     const answer = {
       ...makeAssistantMessage([{ type: "text", text: "saved final" }]),
@@ -246,7 +289,7 @@ describe("native agent execution checkpoints", () => {
             both.resolve();
           }
           await finish.promise;
-          return { content: [] };
+          return { content: [], details: {} };
         },
       }),
     );
@@ -335,7 +378,7 @@ describe("native agent execution checkpoints", () => {
           await new Promise<void>((resolve) => {
             signal?.addEventListener("abort", () => resolve(), { once: true });
           });
-          return { content: [] };
+          return { content: [], details: {} };
         },
       };
       const { agent } = captureAgent([tool]);

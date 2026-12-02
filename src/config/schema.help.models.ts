@@ -185,7 +185,7 @@ export const MODEL_FIELD_HELP: Record<string, string> = {
   "agents.defaults.experimental.usageRankedToolIndex":
     "Opt in to usage-ranked Code Mode, Tool Search, and MCP tool directory prompt indexes in the embedded OpenClaw runtime (default: false). Stores only tool IDs, decayed scores, and timestamps in operator-owned agent storage for 90 days; excludes incognito sessions. Rankings stay frozen until a prompt-prefix boundary. Does not change tool permissions or Codex. Inspect, import past usage, or reset with openclaw tools usage.",
   "agents.defaults.experimental.nativeDurability":
-    "Experimental native OpenClaw loop checkpoints (default: false). Stores current execution checkpoints in the existing session transcript and recovers tool boundaries after restart. Does not checkpoint arbitrary JavaScript stacks or change Codex execution. Keep disabled outside isolated durability experiments.",
+    "Experimental recovery of interrupted native tool batches after Gateway restart (default: false). Reuses saved results, continues unstarted calls and reports uncertain effects without automatically repeating them. Uses the existing session transcript; does not restore approval/question waits or running scripts. Test with isolated state before production use.",
   "agents.defaults.experimental.localModelLean":
     "Advanced troubleshooting override that restricts optional tools such as browser, automations, and message. Off by default; supported local runtimes use automatic Tool Search without this restriction. Explicit tool allows and required delivery tools are preserved.",
   "agents.defaults.startupContext":

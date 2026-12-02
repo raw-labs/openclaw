@@ -1,5 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
+import {
+  createNativeDurabilityJournal,
+  NATIVE_DURABILITY_CUSTOM_TYPE,
+} from "../../config/sessions/native-execution-checkpoint.js";
 import { createStubTool } from "../test-helpers/agent-tool-stubs.js";
 import {
   createAssistant,
@@ -10,10 +14,6 @@ import {
   testModel,
 } from "./agent-session-loop-correctness.test-support.js";
 import { agentSessionResumeDurable } from "./agent-session-prompting.js";
-import {
-  createNativeDurabilityJournal,
-  NATIVE_DURABILITY_CUSTOM_TYPE,
-} from "./native-durability.js";
 import { withSessionState } from "./session-manager-fixtures.test-support.js";
 import { withSelectedTranscriptReader } from "./session-manager-reader.test-support.js";
 import { SessionManager } from "./session-manager.js";
@@ -89,6 +89,9 @@ it("does not adopt another run's cursor or a fork's copied live computation", as
       expect(
         await createNativeDurabilityJournal(manager, { runId: "other" }).load(),
       ).toBeUndefined();
+      await manager.appendResetBoundaryAsync("reset");
+      expect(await journal.load()).toBeUndefined();
+      await journal.commit({ version: 1, phase: "request", batches: [] });
       await manager.appendCustomEntryAsync(NATIVE_DURABILITY_CUSTOM_TYPE, {
         sessionId: "another-session",
         runId: "original",

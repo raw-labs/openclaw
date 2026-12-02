@@ -1,3 +1,3 @@
-# Native checkpoint experiment: independent core state-machine cases, real SQLite
+# Native tool-batch recovery: independent core state-machine cases, real SQLite
 # session reopen, and fresh-Gateway SIGKILL proof protect different boundaries.
-800
+450
