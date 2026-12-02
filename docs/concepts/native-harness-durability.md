@@ -71,18 +71,29 @@ retire earlier cursors; recovery then uses the existing history-reconciliation
 path unless there is a later matching checkpoint. Incognito sessions do not install the journal. Ordinary user Stop closes
 the cursor; restart/handoff aborts retain its last execution boundary.
 
-Snapshots are capped at 8 MiB **each**, not per session. Exceeding the limit stops
-execution before another effect rather than truncating tool arguments. Each
-transition appends a snapshot. Retirement and disabling do not delete historical
-snapshots; they follow existing session retention.
+The in-memory execution checkpoint is capped at 8 MiB, not per session.
+Exceeding the limit stops execution before another effect rather than truncating
+tool arguments. Within a response, the journal stores each assistant fragment and
+its arguments once, then appends small changes containing batch indexes and newly
+started or terminal call IDs. Each change links to the previous checkpoint entry;
+recovery refuses a missing link rather than treat an uncertain call as unstarted.
+Request and completion records are independent recovery anchors. The first commit
+in a recovered run also establishes a new anchor under that run's identity.
 
-A local SQLite-backed fixture with 100 sequential no-op calls and 1 KiB arguments
-per call measured 1.21 s disabled and 3.05 s enabled. The enabled run added 105
-checkpoint records totaling 11.40 MB of JSON. Agent database plus WAL growth was
-6.62 MB disabled and 14.31 MB enabled. These are one fixture sample, not production
-latency guarantees or CI performance thresholds. The write/storage amplification
-is material; long-session capacity and retention need evaluation before enabling
-this by default.
+These versioned custom entries still use the existing transcript schema. The
+reader accepts earlier full-snapshot checkpoints as well as linked changes.
+An earlier experimental binary that only understands full snapshots cannot resume
+the newer changes; it fails closed. Retirement and disabling do not delete old
+records; all records follow existing session retention. This reduces repeated
+payloads, not the number of required intent-before-effect commits. In-memory
+checkpoint cloning and size checks still operate on the full execution state.
+
+The PR records before/after measurements from the SQLite-backed fixture with 100
+sequential no-op calls and 1 KiB arguments per call. Checkpoint JSON bytes measure
+serialized checkpoint entries, not total storage writes or retained database size.
+Database/WAL growth includes allocation and other transcript writes. Fixture timings
+are not production latency guarantees. Long-session capacity and retention still
+need evaluation before enabling this by default.
 
 Disabling the feature loses checkpoint-driven recovery; generic transcript
 recovery is not equivalent. A pre-feature binary also rejects the

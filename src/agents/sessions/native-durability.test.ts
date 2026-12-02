@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import { Type } from "typebox";
 import { assert, expect, it, vi } from "vitest";
+import { AgentDurableCursor } from "../../../packages/agent-core/src/agent-durability.js";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
 import { createNativeDurabilityJournal } from "../../config/sessions/native-execution-checkpoint.js";
 import { resolveSessionTranscriptDatabasePath } from "../../config/sessions/session-accessor.transcript-target.js";
@@ -42,11 +43,13 @@ it("reopens SQLite checkpoints and resumes only unstarted effects through the na
       await manager.appendMessageAsync(
         makeTextToolResult("saved", "effect", "committed", false, 2),
       );
-      await createNativeDurabilityJournal(manager, { runId: "interrupted" }).commit({
-        version: 1,
-        phase: "tools",
-        batches: [{ assistant, started: ["saved", "uncertain"], terminal: [] }],
-      });
+      const cursor = new AgentDurableCursor(
+        createNativeDurabilityJournal(manager, { runId: "interrupted" }),
+      );
+      await cursor.request();
+      await cursor.response(assistant);
+      await cursor.intent(assistant, "saved");
+      await cursor.intent(assistant, "uncertain");
 
       const reopened = await SessionManager.openAsync(scope, state.workspaceDir);
       const execute = vi.fn(async (_id: string) => ({
@@ -305,4 +308,56 @@ it("measures checkpoint writes for a real SQLite-backed 100-call batch without c
     "native checkpoint cost (100 calls, 1 KiB arguments):",
     JSON.stringify(measurements),
   );
+  // Arguments must not be copied on each start intent; timing is not a CI gate.
+  expect(measurements.find((entry) => entry.enabled)?.checkpointJsonBytes).toBeLessThan(300_000);
+});
+
+it("reopens interleaved fragment deltas and fails closed on a missing link", async () => {
+  await withSessionState("native-durable-deltas", async ({ state, scope }) => {
+    await withSelectedTranscriptReader(scope, async () => {
+      const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+      const cursor = new AgentDurableCursor(
+        createNativeDurabilityJournal(manager, { runId: "original" }),
+      );
+      const fragment = (id: string) =>
+        createAssistant(
+          testModel,
+          [
+            {
+              type: "toolCall",
+              id,
+              name: "effect",
+              arguments: { id },
+            },
+          ],
+          "toolUse",
+        );
+      const first = fragment("first");
+      const second = fragment("second");
+      await cursor.request();
+      await cursor.response(first);
+      await cursor.intent(first, "first");
+      await cursor.response(second);
+      await cursor.intent(second, "second");
+      await cursor.terminal(first, "first");
+      const reopened = await SessionManager.openAsync(scope, state.workspaceDir);
+      const recovered = createNativeDurabilityJournal(reopened, {
+        runId: "recovery",
+        recoverRunId: "original",
+      });
+      expect(await recovered.load()).toMatchObject({
+        phase: "tools",
+        batches: [
+          { assistant: first, started: ["first"], terminal: ["first"] },
+          { assistant: second, started: ["second"], terminal: [] },
+        ],
+      });
+      await reopened.appendCustomEntryAsync(NATIVE_DURABILITY_CUSTOM_TYPE, {
+        sessionId: reopened.getSessionId(),
+        runId: "original",
+        checkpoint: { version: 2, previous: "missing-record", batches: [] },
+      });
+      await expect(recovered.load()).rejects.toThrow("Incomplete native harness checkpoint chain");
+    });
+  });
 });
