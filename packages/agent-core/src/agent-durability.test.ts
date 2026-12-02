@@ -408,6 +408,20 @@ describe("native agent execution checkpoints", () => {
     expect(executed).toEqual([]);
   });
 
+  it("rejects an oversized checkpoint before effects and retains the last committed boundary", async () => {
+    const executed: string[] = [];
+    const call = { ...makeCall("effect"), arguments: { payload: "x".repeat(8 * 1024 * 1024) } };
+    const { agent } = captureAgent([makeTool("effect", executed)], {}, [[call]]);
+    const state = journal();
+    setInternalAgentDurability(agent, state);
+    await expect(agent.prompt("run")).rejects.toMatchObject({
+      name: "AgentDurabilityError",
+      cause: expect.objectContaining({ message: expect.stringContaining("8 MiB") }),
+    });
+    expect(executed).toEqual([]);
+    expect(state.checkpoint?.phase).toBe("request");
+  });
+
   it("owns mutable recovery state when the journal returns frozen transcript entries", async () => {
     const assistant = { ...makeAssistantMessage([makeCall("pending")]), turnId: "frozen-response" };
     const saved: InternalAgentCheckpoint = {

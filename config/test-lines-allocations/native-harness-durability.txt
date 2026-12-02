@@ -1,3 +1,3 @@
-# Native tool-batch recovery: independent core state-machine cases, real SQLite
-# session reopen, and fresh-Gateway SIGKILL proof protect different boundaries.
-450
+# Native tool-batch recovery: core state-machine/size-limit cases, SQLite lifecycle,
+# compatibility and write-cost checks, and fresh-Gateway crash/retirement proofs.
+750

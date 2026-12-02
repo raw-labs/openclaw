@@ -1,9 +1,12 @@
-import { expect, it, vi } from "vitest";
+import { stat } from "node:fs/promises";
+import { Type } from "typebox";
+import { assert, expect, it, vi } from "vitest";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
 import {
   createNativeDurabilityJournal,
   NATIVE_DURABILITY_CUSTOM_TYPE,
 } from "../../config/sessions/native-execution-checkpoint.js";
+import { resolveSessionTranscriptDatabasePath } from "../../config/sessions/session-accessor.transcript-target.js";
 import { createStubTool } from "../test-helpers/agent-tool-stubs.js";
 import {
   createAssistant,
@@ -117,4 +120,190 @@ it("fails closed on an unsupported stored checkpoint instead of starting inferen
       expect(streamMocks.streamSimple).not.toHaveBeenCalled();
     });
   });
+});
+
+it.each(["reset", "compaction"] as const)(
+  "does not resume a pre-%s tool batch after reopening SQLite",
+  async (boundary) => {
+    await withSessionState(`native-durable-${boundary}`, async ({ state, scope }) => {
+      await withSelectedTranscriptReader(scope, async () => {
+        const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+        const first = await manager.appendMessageAsync({
+          role: "user",
+          content: "Old task",
+          timestamp: 1,
+        });
+        const assistant = createAssistant(
+          testModel,
+          [
+            {
+              type: "toolCall",
+              id: "obsolete",
+              name: "effect",
+              arguments: {},
+            },
+          ],
+          "toolUse",
+        );
+        await manager.appendMessageAsync(assistant);
+        await createNativeDurabilityJournal(manager, { runId: "old" }).commit({
+          version: 1,
+          phase: "tools",
+          batches: [{ assistant, started: [], terminal: [] }],
+        });
+        assert(first, "Seed user entry must be committed");
+        if (boundary === "reset") {
+          await manager.appendResetBoundaryAsync("reset");
+        } else {
+          await manager.appendCompactionAsync("Old task summarized", first, 20);
+        }
+        const execute = vi.fn();
+        const { session } = await createTestSession({
+          sessionManager: await SessionManager.openAsync(scope, state.workspaceDir),
+          nativeDurability: { runId: "recovery", recoverRunId: "old" },
+          customTools: [{ ...createStubTool("effect"), execute }],
+        });
+        expect(await session[agentSessionResumeDurable]()).toBe(false);
+        expect(execute).not.toHaveBeenCalled();
+        expect(streamMocks.streamSimple).not.toHaveBeenCalled();
+      });
+    });
+  },
+);
+
+it.each(["old transcript", "disabled", "enabled"] as const)(
+  "keeps an older tool batch inert on an ordinary prompt (%s)",
+  async (mode) => {
+    await withSessionState("native-durable-compatibility", async ({ state, scope }) => {
+      await withSelectedTranscriptReader(scope, async () => {
+        const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+        await manager.appendMessageAsync({ role: "user", content: "Old task", timestamp: 1 });
+        const assistant = createAssistant(
+          testModel,
+          [
+            {
+              type: "toolCall",
+              id: "old-pending",
+              name: "effect",
+              arguments: {},
+            },
+          ],
+          "toolUse",
+        );
+        await manager.appendMessageAsync(assistant);
+        if (mode !== "old transcript") {
+          await createNativeDurabilityJournal(manager, { runId: "old" }).commit({
+            version: 1,
+            phase: "tools",
+            batches: [{ assistant, started: [], terminal: [] }],
+          });
+        }
+        const execute = vi.fn();
+        streamMocks.streamSimple.mockImplementation((model, context) => {
+          expect(context.messages).not.toContainEqual(expect.objectContaining({ role: "custom" }));
+          return createAssistantResultStream(createAssistant(model, "New task completed"));
+        });
+        const enabled = mode !== "disabled";
+        const { session } = await createTestSession({
+          sessionManager: manager,
+          nativeDurability: enabled ? { runId: "new" } : undefined,
+          customTools: [{ ...createStubTool("effect"), execute }],
+        });
+        await session.prompt("New foreground task");
+        const { session: reopened } = await createTestSession({
+          sessionManager: await SessionManager.openAsync(scope, state.workspaceDir),
+          nativeDurability: { runId: "recovery", recoverRunId: "new" },
+          customTools: [{ ...createStubTool("effect"), execute }],
+        });
+        expect(await reopened[agentSessionResumeDurable]()).toBe(enabled);
+        expect(execute).not.toHaveBeenCalled();
+        expect(streamMocks.streamSimple).toHaveBeenCalledTimes(1);
+      });
+    });
+  },
+);
+
+it("measures checkpoint writes for a real SQLite-backed 100-call batch without changing effects", async () => {
+  const measurements: Array<{
+    enabled: boolean;
+    milliseconds: number;
+    checkpointRecords: number;
+    checkpointJsonBytes: number;
+    databaseAndWalGrowthBytes: number;
+  }> = [];
+  for (const enabled of [false, true]) {
+    streamMocks.streamSimple.mockReset();
+    await withSessionState("native-durable-cost", async ({ state, scope }) => {
+      await withSelectedTranscriptReader(scope, async () => {
+        const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+        const calls = Array.from({ length: 100 }, (_, index) => ({
+          type: "toolCall" as const,
+          id: `effect-${index}`,
+          name: "effect",
+          arguments: { index, payload: "x".repeat(1024) },
+        }));
+        const executed: string[] = [];
+        streamMocks.streamSimple
+          .mockImplementationOnce((model) =>
+            createAssistantResultStream(createAssistant(model, calls, "toolUse")),
+          )
+          .mockImplementation((model) =>
+            createAssistantResultStream(createAssistant(model, "Done")),
+          );
+        const { session } = await createTestSession({
+          sessionManager: manager,
+          nativeDurability: enabled ? { runId: "measured" } : undefined,
+          customTools: [
+            {
+              ...createStubTool("effect"),
+              parameters: Type.Object({ index: Type.Number(), payload: Type.String() }),
+              executionMode: "sequential",
+              execute: async (id) => {
+                executed.push(id);
+                return { content: [], details: {} };
+              },
+            },
+          ],
+        });
+        const database = resolveSessionTranscriptDatabasePath(scope);
+        const size = async () =>
+          (
+            await Promise.all(
+              ["", "-wal", "-shm"].map((suffix) =>
+                stat(database + suffix).then(
+                  (value) => value.size,
+                  () => 0,
+                ),
+              ),
+            )
+          ).reduce((sum, value) => sum + value, 0);
+        const before = await size();
+        const started = performance.now();
+        await session.prompt("Run the ordered batch");
+        const milliseconds = performance.now() - started;
+        expect(executed).toEqual(calls.map((call) => call.id));
+        const entries = manager
+          .getEntries()
+          .filter(
+            (entry) =>
+              entry.type === "custom" && entry.customType === NATIVE_DURABILITY_CUSTOM_TYPE,
+          );
+        expect(entries.length > 0).toBe(enabled);
+        measurements.push({
+          enabled,
+          milliseconds: Math.round(milliseconds),
+          checkpointRecords: entries.length,
+          checkpointJsonBytes: entries.reduce(
+            (sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)),
+            0,
+          ),
+          databaseAndWalGrowthBytes: (await size()) - before,
+        });
+      });
+    });
+  }
+  console.info(
+    "native checkpoint cost (100 calls, 1 KiB arguments):",
+    JSON.stringify(measurements),
+  );
 });

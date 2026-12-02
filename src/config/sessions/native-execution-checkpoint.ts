@@ -34,6 +34,7 @@ export function createNativeDurabilityJournal(
       const entry = branch.findLast(
         (candidate) =>
           candidate.type === "reset" ||
+          candidate.type === "compaction" ||
           (candidate.type === "custom" && candidate.customType === NATIVE_DURABILITY_CUSTOM_TYPE),
       );
       if (entry?.type !== "custom") {

@@ -66,19 +66,30 @@ This feature recovers native tool batches, not every suspended workflow:
 
 There is no new database, table, or schema-version bump. Checkpoints use the
 existing transcript writer, storage binding, backup and deletion owners.
-Forks cannot adopt a source session's live cursor. Reset boundaries retire earlier
-cursors. Incognito sessions do not install the journal. Ordinary user Stop closes
+Forks cannot adopt a source session's live cursor. Reset and compaction boundaries
+retire earlier cursors; recovery then uses the existing history-reconciliation
+path unless there is a later matching checkpoint. Incognito sessions do not install the journal. Ordinary user Stop closes
 the cursor; restart/handoff aborts retain its last execution boundary.
 
-Snapshots are capped at 8 MiB. Exceeding the limit stops execution before another
-effect rather than truncating tool arguments. Each transition appends a snapshot;
-large batches therefore increase storage and writer work. Historical snapshots
-follow existing session retention. Long-session storage and latency need further
-qualification before a default rollout.
+Snapshots are capped at 8 MiB **each**, not per session. Exceeding the limit stops
+execution before another effect rather than truncating tool arguments. Each
+transition appends a snapshot. Retirement and disabling do not delete historical
+snapshots; they follow existing session retention.
 
-Disabling the feature or running an older binary loses checkpoint-driven recovery;
-generic transcript recovery is not equivalent. Retain a verified state backup and
-its matching binary before testing an upgrade or rollback.
+A local SQLite-backed fixture with 100 sequential no-op calls and 1 KiB arguments
+per call measured 1.21 s disabled and 3.05 s enabled. The enabled run added 105
+checkpoint records totaling 11.40 MB of JSON. Agent database plus WAL growth was
+6.62 MB disabled and 14.31 MB enabled. These are one fixture sample, not production
+latency guarantees or CI performance thresholds. The write/storage amplification
+is material; long-session capacity and retention need evaluation before enabling
+this by default.
+
+Disabling the feature loses checkpoint-driven recovery; generic transcript
+recovery is not equivalent. A pre-feature binary also rejects the
+`nativeDurability` config key, even when it is `false`: **remove that key before
+rolling back**. Unknown checkpoint custom entries remain ordinary retained
+transcript metadata for the older binary. No stronger recovery guarantee carries
+across that rollback. Retain a verified state backup and its matching binary.
 
 ## Verification
 
@@ -87,6 +98,13 @@ reopen SQLite-backed transcripts and resume through the native session API. A
 real-process test kills an isolated Gateway during a tool effect and checks the
 recovered batch, invocation counts, provider input, and stored final reply.
 
-These are scripted-provider tests, not live model or OAuth qualification. Repeated
-recovery crashes, lifecycle changes, final-delivery crash boundaries, remote
-workers, and upgrade/retention/performance behavior need additional qualification.
+The scoped qualification includes another process crash during recovery, an
+acknowledged Stop followed by restart, reset/deletion followed by restart,
+SQLite reopen after compaction, new prompts with recording disabled or enabled,
+and checkpoint-size rejection before effects. The PR records the exact process
+and binary-exchange evidence actually run.
+
+These are scripted-provider tests, not live model or OAuth qualification. Crashes
+at every possible delivery boundary, host reboot, remote workers, other platforms,
+and a complete release-version/long-session performance matrix are not covered.
+This remains opt-in native tool-batch recovery, not a default-on rollout.
