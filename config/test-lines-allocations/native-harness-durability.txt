@@ -1,3 +1,4 @@
-# Native tool-batch recovery: core state-machine/size-limit cases, SQLite lifecycle,
-# compatibility and write-cost checks, and fresh-Gateway crash/retirement proofs.
-750
+# Native tool-batch recovery: core transitions, SQLite lifecycle and write-cost
+# checks, large Unicode/chunk failure cases, eight monkey schedules, and six real
+# Gateway crash/retirement scenarios. +1402 net test lines; 400 ordinary +1002.
+1002

@@ -86,7 +86,7 @@ export function createNativeDurabilityJournal(
               if (record.runId !== expectedRunId) {
                 return undefined;
               }
-              latest = { id, runId: record.runId as string };
+              latest = { id, runId: expectedRunId };
             } else if (!expected || expected.id !== id || expected.runId !== record.runId) {
               throw new Error("Incomplete native execution journal chain; recovery stopped.");
             }
