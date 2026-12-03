@@ -90,13 +90,13 @@ it("does not adopt another run's cursor or a fork's copied live computation", as
     await withSelectedTranscriptReader(scope, async () => {
       const manager = await SessionManager.openAsync(scope, state.workspaceDir);
       const journal = createNativeDurabilityJournal(manager, { runId: "original" });
-      await journal.commit({ version: 1, phase: "request", batches: [] });
+      await journal.commit({ kind: "request" });
       expect(
         await createNativeDurabilityJournal(manager, { runId: "other" }).load(),
       ).toBeUndefined();
       await manager.appendResetBoundaryAsync("reset");
       expect(await journal.load()).toBeUndefined();
-      await journal.commit({ version: 1, phase: "request", batches: [] });
+      await journal.commit({ kind: "request" });
       await manager.appendCustomEntryAsync(NATIVE_DURABILITY_CUSTOM_TYPE, {
         sessionId: "another-session",
         runId: "original",
@@ -148,11 +148,11 @@ it.each(["reset", "compaction"] as const)(
           "toolUse",
         );
         await manager.appendMessageAsync(assistant);
-        await createNativeDurabilityJournal(manager, { runId: "old" }).commit({
-          version: 1,
-          phase: "tools",
-          batches: [{ assistant, started: [], terminal: [] }],
-        });
+        const old = new AgentDurableCursor(
+          createNativeDurabilityJournal(manager, { runId: "old" }),
+        );
+        await old.request();
+        await old.response(assistant);
         assert(first, "Seed user entry must be committed");
         if (boundary === "reset") {
           await manager.appendResetBoundaryAsync("reset");
@@ -194,11 +194,11 @@ it.each(["old transcript", "disabled", "enabled"] as const)(
         );
         await manager.appendMessageAsync(assistant);
         if (mode !== "old transcript") {
-          await createNativeDurabilityJournal(manager, { runId: "old" }).commit({
-            version: 1,
-            phase: "tools",
-            batches: [{ assistant, started: [], terminal: [] }],
-          });
+          const old = new AgentDurableCursor(
+            createNativeDurabilityJournal(manager, { runId: "old" }),
+          );
+          await old.request();
+          await old.response(assistant);
         }
         const execute = vi.fn();
         streamMocks.streamSimple.mockImplementation((model, context) => {
@@ -312,7 +312,7 @@ it("measures checkpoint writes for a real SQLite-backed 100-call batch without c
   expect(measurements.find((entry) => entry.enabled)?.checkpointJsonBytes).toBeLessThan(300_000);
 });
 
-it("reopens interleaved fragment deltas and fails closed on a missing link", async () => {
+it("reopens interleaved fragment transitions and fails closed on a missing link", async () => {
   await withSessionState("native-durable-deltas", async ({ state, scope }) => {
     await withSelectedTranscriptReader(scope, async () => {
       const manager = await SessionManager.openAsync(scope, state.workspaceDir);
@@ -355,9 +355,13 @@ it("reopens interleaved fragment deltas and fails closed on a missing link", asy
       await reopened.appendCustomEntryAsync(NATIVE_DURABILITY_CUSTOM_TYPE, {
         sessionId: reopened.getSessionId(),
         runId: "original",
-        checkpoint: { version: 2, previous: "missing-record", batches: [] },
+        format: 1,
+        kind: "start",
+        batch: 0,
+        callId: "second",
+        previous: { id: "missing-record", runId: "original" },
       });
-      await expect(recovered.load()).rejects.toThrow("Incomplete native harness checkpoint chain");
+      await expect(recovered.load()).rejects.toThrow("Incomplete native execution journal chain");
     });
   });
 });
@@ -458,3 +462,135 @@ it.each([1, 7, 42, 97, 255, 1024, 65537, 0xdeadbeef])(
     });
   },
 );
+
+it("reopens chunked individual and aggregate payloads above the former 8 MiB cap", async () => {
+  await withSessionState("native-large-payload", async ({ state, scope }) => {
+    await withSelectedTranscriptReader(scope, async () => {
+      const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+      const cursor = new AgentDurableCursor(
+        createNativeDurabilityJournal(manager, { runId: "large" }),
+      );
+      await cursor.request();
+      const responses = [9, 1].map((mib, index) =>
+        createAssistant(
+          testModel,
+          [
+            {
+              type: "toolCall",
+              id: `large-${index}`,
+              name: "effect",
+              arguments: { payload: "λ🙂".repeat(Math.ceil((mib * 1024 * 1024) / 6)) },
+            },
+          ],
+          "toolUse",
+        ),
+      );
+      for (const response of responses) {
+        await cursor.response(response);
+        await cursor.intent(
+          response,
+          response.content[0]!.type === "toolCall" ? response.content[0]!.id : "",
+        );
+      }
+      const reopened = await SessionManager.openAsync(scope, state.workspaceDir);
+      // Recovery must not request a whole-branch array, even with large old history.
+      const branch = vi.spyOn(reopened, "getBranch").mockImplementation(() => {
+        throw new Error("whole branch read");
+      });
+      const journal = createNativeDurabilityJournal(reopened, {
+        runId: "resumed",
+        recoverRunId: "large",
+      });
+      const saved = await journal.load();
+      expect(saved).toMatchObject({
+        phase: "tools",
+        batches: responses.map((assistant, i) => ({
+          assistant,
+          started: [`large-${i}`],
+          terminal: [],
+        })),
+      });
+      branch.mockRestore();
+      const records = manager
+        .getEntries()
+        .filter((e) => e.type === "custom" && e.customType === NATIVE_DURABILITY_CUSTOM_TYPE);
+      for (const record of records) {
+        expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThan(300_000);
+      }
+      const resumed = new AgentDurableCursor(journal);
+      await resumed.load();
+      await resumed.terminal(responses[0]!, "large-0");
+      await resumed.complete();
+      expect(
+        await createNativeDurabilityJournal(
+          await SessionManager.openAsync(scope, state.workspaceDir),
+          {
+            runId: "again",
+            recoverRunId: "resumed",
+          },
+        ).load(),
+      ).toMatchObject({ phase: "complete", answer: responses[1] });
+    });
+  });
+});
+
+it("ignores uncommitted response chunks after a write failure and refuses missing committed payloads", async () => {
+  await withSessionState("native-payload-crash", async ({ state, scope }) => {
+    await withSelectedTranscriptReader(scope, async () => {
+      const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+      const cursor = new AgentDurableCursor(
+        createNativeDurabilityJournal(manager, { runId: "crashed" }),
+      );
+      await cursor.request();
+      const assistant = createAssistant(
+        testModel,
+        [
+          {
+            type: "toolCall",
+            id: "pending",
+            name: "effect",
+            arguments: { text: "x".repeat(200_000) },
+          },
+        ],
+        "toolUse",
+      );
+      const append = manager.appendCustomEntryAsync.bind(manager);
+      let writes = 0;
+      const failure = vi
+        .spyOn(manager, "appendCustomEntryAsync")
+        .mockImplementation(async (...args) => {
+          if (++writes === 2) {
+            throw new Error("injected chunk write failure");
+          }
+          return append(...args);
+        });
+      await expect(cursor.response(assistant)).rejects.toThrow("Could not commit");
+      failure.mockRestore();
+      const reopened = await SessionManager.openAsync(scope, state.workspaceDir);
+      expect(await createNativeDurabilityJournal(reopened, { runId: "crashed" }).load()).toEqual({
+        phase: "request",
+        batches: [],
+      });
+      const request = reopened
+        .getEntries()
+        .findLast(
+          (e) =>
+            e.type === "custom" &&
+            e.customType === NATIVE_DURABILITY_CUSTOM_TYPE &&
+            (e.data as { kind?: string }).kind === "request",
+        );
+      assert(request);
+      await reopened.appendCustomEntryAsync(NATIVE_DURABILITY_CUSTOM_TYPE, {
+        format: 1,
+        sessionId: reopened.getSessionId(),
+        runId: "crashed",
+        kind: "response",
+        previous: { id: request.id, runId: "crashed" },
+        payload: ["missing-chunk"],
+      });
+      await expect(
+        createNativeDurabilityJournal(reopened, { runId: "crashed" }).load(),
+      ).rejects.toThrow("incomplete");
+    });
+  });
+});

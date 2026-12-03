@@ -1,9 +1,12 @@
 import { createAssistantMessageEventStream } from "@openclaw/ai/event-stream";
+import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import {
   AgentDurabilityError,
-  parseInternalAgentCheckpoint,
+  parseInternalAgentTransition,
+  applyInternalAgentTransition,
+  type InternalAgentTransition,
   type InternalAgentCheckpoint,
   type InternalAgentDurability,
 } from "./agent-durability.js";
@@ -27,7 +30,7 @@ import { setInternalAgentDurability } from "./internal-hooks.js";
 import type { AgentMessage } from "./types.js";
 
 function journal(initial?: InternalAgentCheckpoint) {
-  let checkpoint = initial;
+  let checkpoint = initial ? structuredClone(initial) : undefined;
   const writes: InternalAgentCheckpoint[] = [];
   return {
     writes,
@@ -37,8 +40,8 @@ function journal(initial?: InternalAgentCheckpoint) {
     async load() {
       return checkpoint;
     },
-    async commit(next: InternalAgentCheckpoint) {
-      checkpoint = structuredClone(next);
+    async commit(next: InternalAgentTransition) {
+      checkpoint = applyInternalAgentTransition(checkpoint, structuredClone(next));
       writes.push(checkpoint);
     },
   } satisfies InternalAgentDurability & {
@@ -71,10 +74,7 @@ describe("native agent execution checkpoints", () => {
     setInternalAgentDurability(agent, {
       load: () => state.load(),
       async commit(checkpoint) {
-        if (
-          checkpoint.phase !== "complete" &&
-          checkpoint.batches.some((batch) => batch.started.includes("effect"))
-        ) {
+        if (checkpoint.kind === "start") {
           intent.resolve();
           await release.promise;
         }
@@ -116,7 +116,6 @@ describe("native agent execution checkpoints", () => {
     setInternalAgentDurability(
       agent,
       journal({
-        version: 1,
         phase: "tools",
         batches: [{ assistant, started: ["done", "uncertain"], terminal: [] }],
       }),
@@ -162,7 +161,6 @@ describe("native agent execution checkpoints", () => {
     setInternalAgentDurability(
       agent,
       journal({
-        version: 1,
         phase: "tools",
         batches: [{ assistant, started: ["done", "uncertain"], terminal: [] }],
       }),
@@ -200,7 +198,6 @@ describe("native agent execution checkpoints", () => {
   it("does not repeat recovered effects when recovery itself stops at the next request", async () => {
     const assistant = { ...makeAssistantMessage([makeCall("pending")]), turnId: "first-crash" };
     const state = journal({
-      version: 1,
       phase: "tools",
       batches: [{ assistant, started: [], terminal: [] }],
     });
@@ -247,9 +244,8 @@ describe("native agent execution checkpoints", () => {
       const agent = new Agent({ initialState: { model, messages: [user()] }, streamFn: stream });
       const state = journal(
         complete
-          ? { version: 1, phase: "complete", answer }
+          ? { phase: "complete", answer }
           : {
-              version: 1,
               phase: "tools",
               batches: [{ assistant: answer, started: [], terminal: [] }],
             },
@@ -271,7 +267,7 @@ describe("native agent execution checkpoints", () => {
     const { agent, requests } = captureAgent([], { initialState: { messages: [user()] } }, [
       [{ type: "text", text: "retried" }],
     ]);
-    setInternalAgentDurability(agent, journal({ version: 1, phase: "request", batches: [] }));
+    setInternalAgentDurability(agent, journal({ phase: "request", batches: [] }));
     await agent.resume();
     expect(requests).toHaveLength(1);
     expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "retried" }] });
@@ -335,7 +331,6 @@ describe("native agent execution checkpoints", () => {
     setInternalAgentDurability(
       agent,
       journal({
-        version: 1,
         phase: "tools",
         batches: [{ assistant: saved, started: ["done"], terminal: [] }],
       }),
@@ -359,7 +354,6 @@ describe("native agent execution checkpoints", () => {
     setInternalAgentDurability(
       agent,
       journal({
-        version: 1,
         phase: "tools",
         batches: [{ assistant, started: ["yield"], terminal: ["yield"] }],
       }),
@@ -408,24 +402,24 @@ describe("native agent execution checkpoints", () => {
     expect(executed).toEqual([]);
   });
 
-  it("rejects an oversized checkpoint before effects and retains the last committed boundary", async () => {
+  it("admits a response larger than the former aggregate checkpoint cap", async () => {
     const executed: string[] = [];
-    const call = { ...makeCall("effect"), arguments: { payload: "x".repeat(8 * 1024 * 1024) } };
-    const { agent } = captureAgent([makeTool("effect", executed)], {}, [[call]]);
+    const call = { ...makeCall("effect"), arguments: { payload: "x".repeat(9 * 1024 * 1024) } };
+    const { agent } = captureAgent(
+      [{ ...makeTool("effect", executed), parameters: Type.Object({ payload: Type.String() }) }],
+      {},
+      [[call], [{ type: "text", text: "done" }]],
+    );
     const state = journal();
     setInternalAgentDurability(agent, state);
-    await expect(agent.prompt("run")).rejects.toMatchObject({
-      name: "AgentDurabilityError",
-      cause: expect.objectContaining({ message: expect.stringContaining("8 MiB") }),
-    });
-    expect(executed).toEqual([]);
-    expect(state.checkpoint?.phase).toBe("request");
+    await agent.prompt("run");
+    expect(executed).toEqual(["effect"]);
+    expect(state.checkpoint?.phase).toBe("complete");
   });
 
   it("owns mutable recovery state when the journal returns frozen transcript entries", async () => {
     const assistant = { ...makeAssistantMessage([makeCall("pending")]), turnId: "frozen-response" };
     const saved: InternalAgentCheckpoint = {
-      version: 1,
       phase: "tools",
       batches: [{ assistant, started: [], terminal: [] }],
     };
@@ -448,21 +442,13 @@ describe("native agent execution checkpoints", () => {
     expect(state.checkpoint?.phase).toBe("complete");
   });
 
-  it("rejects unsupported persisted state at the storage boundary", () => {
+  it("rejects malformed transitions and obsolete draft snapshots", () => {
     expect(() =>
-      parseInternalAgentCheckpoint({ version: 2, phase: "request", batches: [] }),
+      parseInternalAgentTransition({ version: 1, phase: "request", batches: [] }),
     ).toThrow("malformed");
     expect(() =>
-      parseInternalAgentCheckpoint({
-        version: 1,
-        phase: "tools",
-        batches: [{ assistant: { role: "assistant" }, started: [], terminal: [] }],
-      }),
+      parseInternalAgentTransition({ kind: "response", assistant: { role: "assistant" } }),
     ).toThrow("malformed");
-    expect(parseInternalAgentCheckpoint({ version: 1, phase: "request", batches: [] })).toEqual({
-      version: 1,
-      phase: "request",
-      batches: [],
-    });
+    expect(parseInternalAgentTransition({ kind: "request" })).toEqual({ kind: "request" });
   });
 });

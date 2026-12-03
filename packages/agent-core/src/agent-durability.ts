@@ -9,11 +9,11 @@ type InternalAgentToolCheckpoint = {
   terminal: string[];
 };
 export type InternalAgentCheckpoint =
-  | { version: 1; phase: "complete"; answer?: AssistantMessage }
-  | { version: 1; phase: "request" | "tools"; batches: InternalAgentToolCheckpoint[] };
+  | { phase: "complete"; answer?: AssistantMessage }
+  | { phase: "request" | "tools"; batches: InternalAgentToolCheckpoint[] };
 export interface InternalAgentDurability {
   load(): Promise<InternalAgentCheckpoint | undefined>;
-  commit(checkpoint: InternalAgentCheckpoint): Promise<void>;
+  commit(transition: InternalAgentTransition): Promise<void>;
   /** Restart/handoff aborts retain the last executable boundary; user Stop closes it. */
   preserveOnAbort?(reason: unknown): boolean;
 }
@@ -28,9 +28,6 @@ export class AgentDurabilityError extends Error {
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function strings(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 function assistant(value: unknown): value is AssistantMessage {
   if (!record(value) || value.role !== "assistant" || !Array.isArray(value.content)) {
@@ -58,27 +55,69 @@ function assistant(value: unknown): value is AssistantMessage {
 function isLiveAssistant(message: AssistantHistoryMessage): message is AssistantMessage {
   return message.usage.cost !== undefined;
 }
-function batch(value: unknown): value is InternalAgentToolCheckpoint {
-  return (
-    record(value) && assistant(value.assistant) && strings(value.started) && strings(value.terminal)
-  );
-}
+/** Incremental loop facts; the transcript adapter owns encoding and payload storage. */
+export type InternalAgentTransition =
+  | { kind: "request" }
+  | { kind: "response"; assistant: AssistantMessage }
+  | { kind: "start" | "terminal"; batch: number; callId: string }
+  | { kind: "complete" };
 
-/** Decode persisted internal data once at the transcript adapter's read boundary. */
-export function parseInternalAgentCheckpoint(value: unknown): InternalAgentCheckpoint {
-  if (record(value) && value.version === 1) {
-    if (value.phase === "complete" && (value.answer === undefined || assistant(value.answer))) {
-      return { version: 1, phase: "complete", ...(value.answer ? { answer: value.answer } : {}) };
+export function parseInternalAgentTransition(value: unknown): InternalAgentTransition {
+  if (record(value)) {
+    if (value.kind === "request" || value.kind === "complete") {
+      return { kind: value.kind };
+    }
+    if (value.kind === "response" && assistant(value.assistant)) {
+      return { kind: "response", assistant: value.assistant };
     }
     if (
-      (value.phase === "request" || value.phase === "tools") &&
-      Array.isArray(value.batches) &&
-      value.batches.every(batch)
+      (value.kind === "start" || value.kind === "terminal") &&
+      Number.isSafeInteger(value.batch) &&
+      typeof value.batch === "number" &&
+      value.batch >= 0 &&
+      typeof value.callId === "string"
     ) {
-      return { version: 1, phase: value.phase, batches: value.batches };
+      return { kind: value.kind, batch: value.batch, callId: value.callId };
     }
   }
-  throw new Error("Unsupported or malformed agent execution checkpoint");
+  throw new Error("Unsupported or malformed agent execution transition");
+}
+
+/** Replay one committed fact. No snapshot serialization or historical payload copying. */
+export function applyInternalAgentTransition(
+  state: InternalAgentCheckpoint | undefined,
+  event: InternalAgentTransition,
+): InternalAgentCheckpoint {
+  if (event.kind === "request") {
+    return { phase: "request", batches: [] };
+  }
+  if (!state) {
+    throw new Error("Missing native execution request boundary");
+  }
+  if (event.kind === "complete") {
+    const answer = state.phase === "complete" ? state.answer : state.batches.at(-1)?.assistant;
+    return { phase: "complete", ...(answer ? { answer } : {}) };
+  }
+  if (state.phase === "complete") {
+    throw new Error("Transition after native execution completion");
+  }
+  if (event.kind === "response") {
+    state.batches.push({ assistant: event.assistant, started: [], terminal: [] });
+    state.phase = "tools";
+  } else {
+    const batch = state.batches[event.batch];
+    if (
+      !batch ||
+      !batch.assistant.content.some((p) => p.type === "toolCall" && p.id === event.callId)
+    ) {
+      throw new Error("Invalid native execution call reference");
+    }
+    const ids = event.kind === "start" ? batch.started : batch.terminal;
+    if (!ids.includes(event.callId)) {
+      ids.push(event.callId);
+    }
+  }
+  return state;
 }
 
 /** Match a fragment, not just a provider call ID (which may be reused next response). */
@@ -114,33 +153,34 @@ export function sameDurableAssistant(left: AgentMessage, right: AssistantMessage
 }
 
 export class AgentDurableCursor {
-  private checkpoint: InternalAgentCheckpoint = { version: 1, phase: "request", batches: [] };
+  private checkpoint: InternalAgentCheckpoint | undefined;
   private pending: Promise<void> = Promise.resolve();
   constructor(private readonly journal: InternalAgentDurability) {}
 
   async load(): Promise<InternalAgentCheckpoint | undefined> {
     try {
       const saved = await this.journal.load();
-      if (saved) {
-        // The transcript owns and may freeze decoded entries. Recovery mutations
-        // belong to this cursor, never to the borrowed historical record.
-        this.checkpoint = structuredClone(saved);
-      }
+      this.checkpoint = saved ? structuredClone(saved) : undefined;
       return saved;
     } catch (error) {
       throw new AgentDurabilityError(error);
     }
   }
 
-  private update(change: () => void): Promise<void> {
+  private update(change: () => InternalAgentTransition | undefined): Promise<void> {
     const next = this.pending.then(async () => {
-      change();
-      const snapshot = structuredClone(this.checkpoint);
-      // Fail before admitting another effect rather than truncate executable arguments.
-      if (Buffer.byteLength(JSON.stringify(snapshot)) > 8 * 1024 * 1024) {
-        throw new Error("Current agent execution checkpoint exceeds 8 MiB");
+      const event = change();
+      if (!event) {
+        return undefined;
       }
-      await this.journal.commit(snapshot);
+      if (!this.checkpoint && event.kind !== "request") {
+        await this.journal.commit({ kind: "request" });
+        this.checkpoint = { phase: "request", batches: [] };
+      }
+      // Await durability before changing local execution position or admitting effects.
+      await this.journal.commit(event);
+      this.checkpoint = applyInternalAgentTransition(this.checkpoint, event);
+      return undefined;
     });
     this.pending = next.catch((error: unknown) => {
       throw error instanceof AgentDurabilityError ? error : new AgentDurabilityError(error);
@@ -149,9 +189,7 @@ export class AgentDurableCursor {
   }
 
   request(): Promise<void> {
-    return this.update(() => {
-      this.checkpoint = { version: 1, phase: "request", batches: [] };
-    });
+    return this.update(() => ({ kind: "request" }));
   }
   response(message: AssistantHistoryMessage): Promise<void> {
     if (!isLiveAssistant(message)) {
@@ -162,55 +200,49 @@ export class AgentDurableCursor {
       );
     }
     return this.update(() => {
-      if (this.checkpoint.phase !== "complete") {
-        if (
-          !this.checkpoint.batches.some((entry) => sameDurableAssistant(entry.assistant, message))
-        ) {
-          this.checkpoint.batches.push({
-            assistant: structuredClone(message),
-            started: [],
-            terminal: [],
-          });
-        }
-        this.checkpoint.phase = "tools";
+      if (this.checkpoint?.phase === "complete") {
+        return undefined;
       }
+      if (
+        this.checkpoint?.batches.some((entry) => sameDurableAssistant(entry.assistant, message))
+      ) {
+        return undefined;
+      }
+      return { kind: "response", assistant: structuredClone(message) };
     });
   }
   intent(message: AssistantMessage, callId: string): Promise<void> {
     return this.update(() => {
-      if (this.checkpoint.phase === "complete") {
-        throw new Error("Cannot execute tools after agent completion");
+      if (!this.checkpoint || this.checkpoint.phase === "complete") {
+        throw new Error("Cannot execute tools without a live checkpoint");
       }
-      const entry = this.checkpoint.batches.find((item) =>
+      const batch = this.checkpoint.batches.findIndex((item) =>
         sameDurableAssistant(item.assistant, message),
       );
-      if (!entry) {
+      if (batch < 0) {
         throw new Error("Tool execution has no committed assistant checkpoint");
       }
-      if (!entry.started.includes(callId)) {
-        entry.started.push(callId);
+      if (this.checkpoint.batches[batch]?.started.includes(callId)) {
+        return undefined;
       }
+      return { kind: "start", batch, callId };
     });
   }
   terminal(message: AssistantMessage, callId: string): Promise<void> {
     return this.update(() => {
-      if (this.checkpoint.phase !== "complete") {
-        const entry = this.checkpoint.batches.find((item) =>
-          sameDurableAssistant(item.assistant, message),
-        );
-        if (entry && !entry.terminal.includes(callId)) {
-          entry.terminal.push(callId);
-        }
+      if (!this.checkpoint || this.checkpoint.phase === "complete") {
+        return undefined;
       }
+      const batch = this.checkpoint.batches.findIndex((item) =>
+        sameDurableAssistant(item.assistant, message),
+      );
+      if (batch < 0 || this.checkpoint.batches[batch]?.terminal.includes(callId)) {
+        return undefined;
+      }
+      return { kind: "terminal", batch, callId };
     });
   }
   complete(): Promise<void> {
-    return this.update(() => {
-      const answer =
-        this.checkpoint.phase === "complete"
-          ? this.checkpoint.answer
-          : this.checkpoint.batches.at(-1)?.assistant;
-      this.checkpoint = { version: 1, phase: "complete", ...(answer ? { answer } : {}) };
-    });
+    return this.update(() => ({ kind: "complete" }));
   }
 }

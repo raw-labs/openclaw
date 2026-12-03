@@ -71,22 +71,37 @@ retire earlier cursors; recovery then uses the existing history-reconciliation
 path unless there is a later matching checkpoint. Incognito sessions do not install the journal. Ordinary user Stop closes
 the cursor; restart/handoff aborts retain its last execution boundary.
 
-The in-memory execution checkpoint is capped at 8 MiB, not per session.
-Exceeding the limit stops execution before another effect rather than truncating
-tool arguments. Within a response, the journal stores each assistant fragment and
-its arguments once, then appends small changes containing batch indexes and newly
-started or terminal call IDs. Each change links to the previous checkpoint entry;
-recovery refuses a missing link rather than treat an uncertain call as unstarted.
-Request and completion records are independent recovery anchors. The first commit
-in a recovered run also establishes a new anchor under that run's identity.
+The journal has one initial format (`format: 1`) with explicit request, response,
+start, terminal, complete, and payload record kinds. The loop commits transitions,
+not full execution snapshots. Each new assistant fragment is serialized once;
+start and terminal records reference its batch index and call ID. Completion
+references the latest response through the journal rather than copying its body.
+There is no aggregate 8 MiB execution-checkpoint cap and no repeated full-state
+clone or size serialization at each tool boundary.
 
-These versioned custom entries still use the existing transcript schema. The
-reader accepts earlier full-snapshot checkpoints as well as linked changes.
-An earlier experimental binary that only understands full snapshots cannot resume
-the newer changes; it fails closed. Retirement and disabling do not delete old
-records; all records follow existing session retention. This reduces repeated
-payloads, not the number of required intent-before-effect commits. In-memory
-checkpoint cloning and size checks still operate on the full execution state.
+Response JSON is split into chunks of at most 64 Ki UTF-16 code units, with a
+response record committing their ordered references only after all chunks are
+saved. This bounds individual payload chunks, not total response size. A crash
+or write failure during chunk persistence leaves retained but uncommitted chunks;
+recovery ignores them and no tool from that partial response can execute. Missing
+committed chunks or transition links stop recovery. Chunking does not stream the
+provider response or eliminate the memory needed to serialize and reconstruct
+one assistant fragment. JavaScript, available memory, database capacity and the
+existing transcript writer still impose practical limits; payloads are not unlimited.
+
+Recovery traverses the selected transcript ancestry back to the current request
+boundary instead of allocating and scanning the entire branch. It checks every
+transition link, session/run binding, and intervening reset/compaction boundary.
+Recovered runs link to their committed predecessor rather than snapshotting the
+recovered state again. This bounds journal traversal to the active execution
+suffix; it does not change the session owner's upstream transcript hydration or
+promise constant-memory recovery of an arbitrarily large active response.
+
+Earlier unpublished full-snapshot and delta formats are intentionally unsupported;
+there is no draft-state migration or compatibility reader. Unsupported matching
+state fails closed. Retained metadata is not deleted. All records, including
+orphaned chunks, follow existing session retention. The change does not reduce
+required intent-before-effect commits or add a new task scheduler.
 
 The PR records before/after measurements from the SQLite-backed fixture with 100
 sequential no-op calls and 1 KiB arguments per call. Checkpoint JSON bytes measure
@@ -112,7 +127,7 @@ recovered batch, invocation counts, provider input, and stored final reply.
 The scoped qualification includes another process crash during recovery, an
 acknowledged Stop followed by restart, reset/deletion followed by restart,
 SQLite reopen after compaction, new prompts with recording disabled or enabled,
-and checkpoint-size rejection before effects. The PR records the exact process
+large-payload chunk recovery, and failure before a response commit. The PR records the exact process
 and binary-exchange evidence actually run.
 
 These are scripted-provider tests, not live model or OAuth qualification. Crashes
