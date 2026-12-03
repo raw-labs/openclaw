@@ -361,3 +361,100 @@ it("reopens interleaved fragment deltas and fails closed on a missing link", asy
     });
   });
 });
+
+// Fixed seeds make every monkey schedule reproducible; expected decisions are
+// derived from the generated ledger, not the checkpoint decoder under test.
+it.each([1, 7, 42, 97, 255, 1024, 65537, 0xdeadbeef])(
+  "survives seeded mixed-receipt SQLite recovery (seed=%s)",
+  async (seed) => {
+    let random = seed;
+    const next = () => {
+      random = (Math.imul(random, 1664525) + 1013904223) >>> 0;
+      return random;
+    };
+    await withSessionState(`native-monkey-${seed}`, async ({ state, scope }) => {
+      await withSelectedTranscriptReader(scope, async () => {
+        const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+        await manager.appendMessageAsync({
+          role: "user",
+          content: "Finish monkey batch",
+          timestamp: 1,
+        });
+        const ledger = Array.from({ length: 24 }, (_, i) => ({
+          id: `seed-${seed}-call-${i}`,
+          state: next() % 3, // 0: never started; 1: uncertain; 2: committed receipt
+          payload: "λ🙂".repeat(next() % 128),
+        }));
+        const assistant = createAssistant(
+          testModel,
+          ledger.map(({ id, payload }) => ({
+            type: "toolCall" as const,
+            id,
+            name: "effect",
+            arguments: { payload },
+          })),
+          "toolUse",
+        );
+        assistant.turnId = `monkey-${seed}`;
+        await manager.appendMessageAsync(assistant);
+        const cursor = new AgentDurableCursor(
+          createNativeDurabilityJournal(manager, { runId: "crashed" }),
+        );
+        await cursor.request();
+        await cursor.response(assistant);
+        // Scramble completion order independently from the assistant's call order.
+        for (const call of ledger.toSorted((a, b) => a.payload.length - b.payload.length)) {
+          if (call.state === 0) {
+            continue;
+          }
+          await cursor.intent(assistant, call.id);
+          if (call.state === 2) {
+            await manager.appendMessageAsync(
+              makeTextToolResult(call.id, "effect", `receipt:${call.id}`, false, 2),
+            );
+            // Some crashes occur after receipt persistence but before terminal checkpoint.
+            if (next() % 2) {
+              await cursor.terminal(assistant, call.id);
+            }
+          }
+        }
+        const executed: string[] = [];
+        streamMocks.streamSimple.mockImplementation((model, context) => {
+          const results = context.messages.filter((m) => m.role === "toolResult");
+          for (const call of ledger) {
+            const matches = results.filter((m) => m.toolCallId === call.id);
+            expect(matches, call.id).toHaveLength(1);
+            expect(matches[0]?.isError, call.id).toBe(call.state === 1);
+          }
+          return createAssistantResultStream(createAssistant(model, `finished:${seed}`));
+        });
+        const tools = [
+          {
+            ...createStubTool("effect"),
+            parameters: Type.Object({ payload: Type.String() }),
+            executionMode: "sequential" as const,
+            execute: async (id: string) => {
+              executed.push(id);
+              return { content: [{ type: "text" as const, text: "new effect" }], details: {} };
+            },
+          },
+        ];
+        const { session } = await createTestSession({
+          sessionManager: await SessionManager.openAsync(scope, state.workspaceDir),
+          nativeDurability: { runId: "resumed", recoverRunId: "crashed" },
+          customTools: tools,
+        });
+        expect(await session[agentSessionResumeDurable]()).toBe(true);
+        expect(executed).toEqual(ledger.filter((call) => call.state === 0).map((call) => call.id));
+        const { session: again } = await createTestSession({
+          sessionManager: await SessionManager.openAsync(scope, state.workspaceDir),
+          nativeDurability: { runId: "again", recoverRunId: "resumed" },
+          customTools: tools,
+        });
+        expect(await again[agentSessionResumeDurable]()).toBe(true);
+        expect(streamMocks.streamSimple).toHaveBeenCalledTimes(1);
+        expect(executed).toHaveLength(ledger.filter((call) => call.state === 0).length);
+      });
+    });
+  },
+);

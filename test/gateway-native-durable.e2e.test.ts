@@ -22,20 +22,25 @@ import { createDeferred } from "./helpers/promise.js";
 import { runQaGatewayFixture } from "./helpers/qa-gateway-cleanup.js";
 
 const PLUGIN = "native-durable-proof";
-const TOOLS = ["durable_first", "durable_held", "durable_tail"] as const;
+const BASE_TOOLS = ["durable_first", "durable_held", "durable_tail"] as const;
 const FINAL = "NATIVE_CHECKPOINT_RECOVERED";
 const GENERIC_RESTART = "The Gateway restarted while you were working.";
 
 for (const scenario of [
   "single crash",
   "recovery crash",
+  "chaos repeated crashes",
   "user Stop",
   "reset",
   "delete",
 ] as const) {
+  const chaos = scenario === "chaos repeated crashes";
+  const TOOLS = chaos
+    ? [...BASE_TOOLS, ...Array.from({ length: 5 }, (_, i) => `durable_chaos_${i}`)]
+    : [...BASE_TOOLS];
   it.skipIf(process.platform === "win32")(
     `qualifies native tool-batch recovery through ${scenario}`,
-    { timeout: 180_000 },
+    { timeout: chaos ? 360_000 : 180_000 },
     async ({ signal, onTestFailed }) => {
       const retired = scenario === "user Stop" || scenario === "reset" || scenario === "delete";
       const failed = createDeferred<never>();
@@ -173,6 +178,7 @@ for (const scenario of [
           [TOOLS[0], "FIRST_COMMITTED_RESULT"],
           [TOOLS[1], "HELD_RESULT_MUST_NOT_BE_RECONSTRUCTED"],
           [TOOLS[2], "TAIL_COMPLETED_RESULT"],
+          ...TOOLS.slice(3).map((name) => [name, "CHAOS_RESULT_MUST_NOT_BE_RECONSTRUCTED"]),
         ])}) {
           api.registerTool({ name, label: name, description: "Native durable crash proof fixture.",
             executionMode: "sequential",
@@ -180,7 +186,8 @@ for (const scenario of [
             async execute(_id, _args, signal) {
               await trace(name + ":invoked");
               await trace(name + ":effect");
-              if (name === ${JSON.stringify(TOOLS[1])} ||
+              if ((${JSON.stringify(chaos)} && name !== ${JSON.stringify(TOOLS[0])}) ||
+                  name === ${JSON.stringify(TOOLS[1])} ||
                   (${JSON.stringify(scenario)} === "recovery crash" && name === ${JSON.stringify(TOOLS[2])})) {
                 await new Promise((resolve) => signal?.addEventListener("abort", resolve, { once: true }));
               }
@@ -261,21 +268,24 @@ for (const scenario of [
           crashed = true;
           await instance.startGateway();
           client = await connectRestartClient(instance, {}, signal);
-          if (scenario === "recovery crash") {
-            await vi.waitFor(
-              async () => {
-                await Promise.race([failed.promise, Promise.resolve()]);
-                expect(await readRestartTrace(tracePath)).toEqual(
-                  TOOLS.flatMap((name) => [`${name}:invoked`, `${name}:effect`]),
-                );
-              },
-              { timeout: 30_000 },
-            );
-            await instance.crashGateway();
-            await client.stopAndWait();
-            client = undefined;
-            await instance.startGateway();
-            client = await connectRestartClient(instance, {}, signal);
+          if (scenario === "recovery crash" || chaos) {
+            // Every restart reaches one new uncertain effect. No fixture deduplicates calls.
+            for (let count = 3; count <= (chaos ? TOOLS.length : 3); count++) {
+              await vi.waitFor(
+                async () => {
+                  await Promise.race([failed.promise, Promise.resolve()]);
+                  expect(await readRestartTrace(tracePath)).toEqual(
+                    TOOLS.slice(0, count).flatMap((name) => [`${name}:invoked`, `${name}:effect`]),
+                  );
+                },
+                { timeout: 30_000 },
+              );
+              await instance.crashGateway();
+              await client.stopAndWait();
+              client = undefined;
+              await instance.startGateway();
+              client = await connectRestartClient(instance, {}, signal);
+            }
           } else if (retired) {
             if (scenario === "delete") {
               await client.request("sessions.create", { key: sessionKey, agentId: "main" });
