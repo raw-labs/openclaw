@@ -1,5 +1,9 @@
 import type { AssistantMessage, ToolResultMessage } from "@openclaw/llm-core";
-import { AgentDurableCursor, sameDurableAssistant } from "./agent-durability.js";
+import {
+  AgentDurableCursor,
+  isAgentDurabilityFailure,
+  sameDurableAssistant,
+} from "./agent-durability.js";
 import { recoverDurableRound, type RecoveredDurableRound } from "./agent-loop-recovery.js";
 import { guardToolRepeatBatch } from "./agent-loop-repeat-batch.js";
 import * as runTools from "./agent-loop-run-tools.js";
@@ -706,8 +710,13 @@ async function executeToolCallGroups(
       for (const { index, entry, outcome } of launched?.completed ?? []) {
         await settle(index, entry, outcome);
       }
-      const skippedIndex =
-        steeringMessages.length > 0 ? 0 : (launched?.rejected?.index ?? entries.length);
+      // A failed journal write is not a tool outcome. Keep unstarted calls pending
+      // for recovery instead of persisting an admission-error receipt for them.
+      const skippedIndex = isAgentDurabilityFailure(fatal?.error)
+        ? entries.length
+        : steeringMessages.length > 0
+          ? 0
+          : (launched?.rejected?.index ?? entries.length);
       if (steeringMessages.length > 0) {
         for (const entry of entries) {
           if ("kind" in entry) {
@@ -769,6 +778,9 @@ async function executeToolCallGroups(
     }
     if (thrown) {
       throw thrown.error;
+    }
+    if (fatal && isAgentDurabilityFailure(fatal.error)) {
+      throw fatal.error;
     }
     if (steeringMessages.length > 0 || fatal || batch.signal?.aborted) {
       break;

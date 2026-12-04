@@ -9,7 +9,7 @@ import type {
   ThinkingBudgets,
   Transport,
 } from "@openclaw/llm-core";
-import { AgentDurabilityError } from "./agent-durability.js";
+import { isAgentDurabilityFailure } from "./agent-durability.js";
 import { runAgentLoop } from "./agent-loop.js";
 import { TranscriptNotContinuableError } from "./errors.js";
 import {
@@ -472,7 +472,7 @@ export class Agent {
         options.resume,
       );
     } catch (error) {
-      if (isDurabilityFailure(error) || this.runtime?.isLocalError?.(error)) {
+      if (isAgentDurabilityFailure(error) || this.runtime?.isLocalError?.(error)) {
         throw error;
       }
       const aborted = abortController.signal.aborted;
@@ -669,11 +669,4 @@ export class Agent {
       }
     }
   }
-}
-
-function isDurabilityFailure(error: unknown): boolean {
-  return (
-    error instanceof AgentDurabilityError ||
-    (error instanceof AggregateError && error.errors.some(isDurabilityFailure))
-  );
 }

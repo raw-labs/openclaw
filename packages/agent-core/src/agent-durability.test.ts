@@ -402,6 +402,34 @@ describe("native agent execution checkpoints", () => {
     expect(executed).toEqual([]);
   });
 
+  it("keeps rejected durable intents pending instead of recording admission receipts", async () => {
+    const executed: string[] = [];
+    const tools = ["effect", "tail"].map((name) =>
+      Object.assign(makeTool(name, executed), {
+        executionMode: "sequential" as const,
+      }),
+    );
+    const { agent } = captureAgent(tools);
+    const state = journal();
+    let failed = false;
+    setInternalAgentDurability(agent, {
+      load: () => state.load(),
+      async commit(event) {
+        if (event.kind === "start" && !failed) {
+          failed = true;
+          throw new Error("intent write rejected");
+        }
+        await state.commit(event);
+      },
+    });
+    await expect(agent.prompt("run")).rejects.toBeInstanceOf(AgentDurabilityError);
+    expect(executed).toEqual([]);
+    expect(agent.state.messages.filter((message) => message.role === "toolResult")).toEqual([]);
+    await agent.resume();
+    expect(executed).toEqual(["effect", "tail"]);
+    expect(state.checkpoint?.phase).toBe("complete");
+  });
+
   it("admits a response larger than the former aggregate checkpoint cap", async () => {
     const executed: string[] = [];
     const call = { ...makeCall("effect"), arguments: { payload: "x".repeat(9 * 1024 * 1024) } };

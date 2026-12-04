@@ -1,4 +1,5 @@
 # Native tool-batch recovery: core transitions, SQLite lifecycle and write-cost
 # checks, large Unicode/chunk failure cases, eight monkey schedules, and six real
-# Gateway crash/retirement scenarios. +1402 net test lines; 400 ordinary +1002.
-1002
+# Gateway crash/retirement scenarios, PostgreSQL fault/chunk proof and shared
+# six-case Gateway engine qualification. +1639 net test lines; 400 ordinary +1239.
+1239

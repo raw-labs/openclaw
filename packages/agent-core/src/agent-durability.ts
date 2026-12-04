@@ -26,6 +26,14 @@ export class AgentDurabilityError extends Error {
   }
 }
 
+/** Local persistence failures must never become transcript tool-result receipts. */
+export function isAgentDurabilityFailure(error: unknown): boolean {
+  return (
+    error instanceof AgentDurabilityError ||
+    (error instanceof AggregateError && error.errors.some(isAgentDurabilityFailure))
+  );
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }

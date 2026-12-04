@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { getEnvironmentData } from "node:worker_threads";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { Client } from "pg";
 import { expect, it, vi } from "vitest";
 import type { GatewayClient } from "../src/gateway/client.js";
 import { buildMockOpenAiResponsesProvider } from "../src/gateway/test-openai-responses-model.js";
+import { dropPostgresTestSchemas } from "../src/infra/postgres-sync/schema-cleanup.test-support.js";
 import { reserveTestPortListener } from "../src/test-utils/port-claims.js";
 import {
   connectRestartClient,
@@ -20,6 +23,9 @@ import { writeOpenAiResponsesText } from "./helpers/openai-responses-sse.js";
 import { createOpenClawTestInstance } from "./helpers/openclaw-test-instance.js";
 import { createDeferred } from "./helpers/promise.js";
 import { runQaGatewayFixture } from "./helpers/qa-gateway-cleanup.js";
+
+const configured = getEnvironmentData("openclaw.test.state.conformance.connection");
+const connection = typeof configured === "string" ? configured : undefined;
 
 const PLUGIN = "native-durable-proof";
 const BASE_TOOLS = ["durable_first", "durable_held", "durable_tail"] as const;
@@ -42,6 +48,7 @@ for (const scenario of [
     `qualifies native tool-batch recovery through ${scenario}`,
     { timeout: chaos ? 360_000 : 180_000 },
     async ({ signal, onTestFailed }) => {
+      const schemaPrefix = `nativeproof_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
       const retired = scenario === "user Stop" || scenario === "reset" || scenario === "delete";
       const failed = createDeferred<never>();
       void failed.promise.catch(() => {});
@@ -150,6 +157,9 @@ for (const scenario of [
         env: restartResumeEnv,
         config: {
           ...base,
+          ...(connection
+            ? { database: { engine: "postgres", postgres: { connection, schemaPrefix } } }
+            : {}),
           update: { checkOnStart: false },
           browser: { enabled: false },
           discovery: { mdns: { mode: "off" } },
@@ -326,6 +336,28 @@ for (const scenario of [
               `${name}:effect`,
             ]),
           );
+          if (connection && !retired) {
+            const database = new Client({ connectionString: connection });
+            await database.connect();
+            try {
+              const schemas = await database.query<{ table_schema: string }>(
+                "SELECT table_schema FROM information_schema.tables WHERE table_name = 'transcript_events' AND starts_with(table_schema, $1)",
+                [`${schemaPrefix}_`],
+              );
+              expect(schemas.rows.length).toBeGreaterThan(0);
+              let records = 0;
+              for (const { table_schema: schema } of schemas.rows) {
+                const result = await database.query<{ count: string }>(`
+                  SELECT count(*) FROM "${schema}".transcript_events
+                  WHERE event_json::jsonb->>'customType' = 'openclaw.native-harness-checkpoint'
+                `);
+                records += Number(result.rows[0]!.count);
+              }
+              expect(records).toBeGreaterThan(0);
+            } finally {
+              await database.end();
+            }
+          }
         },
         async () => {
           // Capture diagnostics before instance.cleanup removes its isolated state.
@@ -333,6 +365,17 @@ for (const scenario of [
         },
         () => client?.stopAndWait(),
         instance.cleanup,
+        async () => {
+          if (connection) {
+            const database = new Client({ connectionString: connection });
+            await database.connect();
+            try {
+              await dropPostgresTestSchemas(database, schemaPrefix);
+            } finally {
+              await database.end();
+            }
+          }
+        },
         () => reservation.listener.closeAllConnections(),
         reservation.releaseListener,
         reservation.claim.release,
