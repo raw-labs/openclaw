@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import {
   AgentDurabilityError,
+  isAgentDurabilityFailure,
   parseInternalAgentTransition,
   applyInternalAgentTransition,
   type InternalAgentTransition,
@@ -61,6 +62,18 @@ function result(callId: string): AgentMessage {
 }
 
 describe("native agent execution checkpoints", () => {
+  it("classifies wrapped checkpoint failures without reading custom diagnostic iterators", () => {
+    const failure = new AgentDurabilityError(new Error("commit rejected"));
+    const aggregate = new AggregateError([failure], "cleanup failed");
+    Object.defineProperty(aggregate.errors, Symbol.iterator, {
+      get() {
+        throw new Error("Unreadable diagnostics");
+      },
+    });
+    expect(isAgentDurabilityFailure(aggregate)).toBe(true);
+    expect(isAgentDurabilityFailure(new AggregateError([], "ordinary failure"))).toBe(false);
+  });
+
   it("awaits durable intent before admitting a real tool and retains the terminal answer", async () => {
     const intent = createDeferred();
     const release = createDeferred();

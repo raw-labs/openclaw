@@ -1,5 +1,5 @@
 import type { AssistantHistoryMessage, AssistantMessage } from "@openclaw/llm-core";
-import { collectNestedErrorCandidates } from "@openclaw/normalization-core/error-coercion";
+import { collectErrorGraphCandidates } from "@openclaw/normalization-core/error-coercion";
 import { resolveAgentAssistantTurnId } from "./tool-execution-context.js";
 import type { AgentMessage } from "./types.js";
 
@@ -29,9 +29,30 @@ export class AgentDurabilityError extends Error {
 
 /** Local persistence failures must never become transcript tool-result receipts. */
 export function isAgentDurabilityFailure(error: unknown): boolean {
-  return collectNestedErrorCandidates(error).some(
-    (candidate) => candidate instanceof AgentDurabilityError,
-  );
+  // Walk causal data, not user-supplied diagnostic getters or array iterators.
+  const candidates = collectErrorGraphCandidates(error, (candidate) => {
+    try {
+      const cause = Object.getOwnPropertyDescriptor(candidate, "cause")?.value;
+      const errors: unknown = Object.getOwnPropertyDescriptor(candidate, "errors")?.value;
+      return Array.isArray(errors)
+        ? [
+            cause,
+            ...Object.keys(errors)
+              .filter((key) => /^(0|[1-9][0-9]*)$/.test(key))
+              .map((key) => Object.getOwnPropertyDescriptor(errors, key)?.value),
+          ]
+        : [cause];
+    } catch {
+      return [];
+    }
+  });
+  return candidates.some((candidate) => {
+    try {
+      return candidate instanceof AgentDurabilityError;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Establish the replacement run's identity before any recovery work can await. */

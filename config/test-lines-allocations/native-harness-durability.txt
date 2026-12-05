@@ -2,5 +2,5 @@
 # checks, large Unicode/chunk failure cases, eight monkey schedules, and six real
 # Gateway crash/retirement scenarios, PostgreSQL fault/chunk proof and shared
 # six-case Gateway engine qualification; recovery adoption and terminal projection.
-# +1726 net test lines; 400 ordinary +1326.
-1326
+# +1739 net test lines; 400 ordinary +1339 (includes classifier regression).
+1339
