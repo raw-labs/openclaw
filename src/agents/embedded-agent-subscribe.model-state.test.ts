@@ -631,3 +631,27 @@ it.each([
     retryUsage ? { input: 340, output: 50, total: 390 } : { input: 100, output: 20, total: 120 },
   );
 });
+
+it("publishes a recovered terminal answer without accounting for another provider request", async () => {
+  const onModelUsage = vi.fn();
+  const { emit, subscription } = createSubscribedSessionHarness({
+    runId: "recovered",
+    onModelUsage,
+  });
+  const message = makeAssistantMessageFixture({
+    stopReason: "stop",
+    content: [{ type: "text", text: "Recovered final" }],
+    usage: makeUsage({ input: 20, output: 5 }),
+  });
+  emit({ type: "agent_start" });
+  emit({ type: "turn_start" });
+  emit({ type: "message_start", message });
+  emit({ type: "message_end", message, recovered: true });
+  emit({ type: "turn_end", message, toolResults: [] });
+  emit({ type: "agent_end", messages: [message], willRetry: false });
+  await subscription.waitForPendingEvents();
+  expect(subscription.getCurrentAttemptAssistant()?.content).toEqual(message.content);
+  expect(subscription.assistantTexts).toContain("Recovered final");
+  expect(subscription.getUsageTotals()).toBeUndefined();
+  expect(onModelUsage).not.toHaveBeenCalled();
+});

@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { adoptAgentCheckpoint } from "../../../packages/agent-core/src/agent-durability.js";
+import { getInternalAgentDurability } from "../../../packages/agent-core/src/internal-hooks.js";
 import {
   enqueueMessageInjection,
   MessageInjectionAcceptedUnconfirmedError,
@@ -63,6 +65,11 @@ export const agentSessionSetPromptPreparation: unique symbol = Symbol.for(
   "openclaw.agent-session.set-prompt-preparation",
 );
 
+/** Host-only restart continuation; never selected by parsing model-visible prompt text. */
+export const agentSessionResumeDurable: unique symbol = Symbol.for(
+  "openclaw.agent-session.resume-durable",
+);
+
 /** @internal Queue prompt-owned context with cleanup for preflight exits. */
 export const agentSessionQueuePromptContext: unique symbol = Symbol.for(
   "openclaw.agent-session.queue-prompt-context",
@@ -113,7 +120,43 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
     super.dispose();
   }
 
-  private async runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+  async [agentSessionResumeDurable](): Promise<boolean> {
+    const journal = getInternalAgentDurability(this.agent);
+    const checkpoint = journal && (await adoptAgentCheckpoint(journal));
+    if (!checkpoint) {
+      return false;
+    }
+    if (!this.model) {
+      throw new Error(formatNoModelSelectedMessage());
+    }
+    // Rebuild the turn-local extension override under the recovered admission.
+    // Extension messages already committed to the transcript must not be appended again.
+    if (checkpoint.phase !== "complete") {
+      const user = this.agent.state.messages.findLast((message) => message.role === "user");
+      if (user?.role === "user") {
+        const content = user.content;
+        const text =
+          typeof content === "string"
+            ? content
+            : content
+                .filter((part) => part.type === "text")
+                .map((part) => part.text)
+                .join("\n");
+        const images =
+          typeof content === "string"
+            ? undefined
+            : content.filter((part): part is ImageContent => part.type === "image");
+        await this.prepareExtensionPrompt(text, images);
+      }
+    }
+    await this.runAgentPrompt([], () => this.agent.resume(checkpoint));
+    return true;
+  }
+
+  private async runAgentPrompt(
+    messages: AgentMessage | AgentMessage[],
+    start = () => this.agent.prompt(messages),
+  ): Promise<void> {
     if (this.logicalPromptActive) {
       throw new Error(
         "Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.",
@@ -124,7 +167,7 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
     this.logicalPromptActive = true;
     let endedForTurnHandoff = false;
     try {
-      await this.runPreparedAgentLoop(() => this.agent.prompt(messages));
+      await this.runPreparedAgentLoop(start);
       while (true) {
         const action = await this.handlePostAgentRun();
         if (action !== "continue") {
@@ -395,20 +438,7 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
       messages.push(...pendingContextMessages);
       this.pendingNextTurnMessages = [];
 
-      const result = await this.currentExtensionRunner.emitBeforeAgentStart(
-        expandedText,
-        currentImages,
-        this.baseSystemPrompt,
-        this.baseSystemPromptOptions,
-      );
-      if (result?.messages) {
-        for (const msg of result.messages) {
-          messages.push(createCustomMessage(msg));
-        }
-      }
-      this.systemPromptOverride = result?.systemPrompt;
-      this.agent.state.systemPrompt =
-        this.systemPromptOverride !== undefined ? this.systemPromptOverride : this.baseSystemPrompt;
+      messages.push(...(await this.prepareExtensionPrompt(expandedText, currentImages)));
     } catch (error) {
       if (steeringAccepted) {
         let cause = error;
@@ -427,6 +457,21 @@ export abstract class AgentSessionPrompting extends AgentSessionBase {
 
     preflightResult?.(true);
     await this.runAgentPrompt(orderSystemUpdateMessages(messages));
+  }
+
+  private async prepareExtensionPrompt(
+    text: string,
+    images?: ImageContent[],
+  ): Promise<CustomMessage[]> {
+    const result = await this.currentExtensionRunner.emitBeforeAgentStart(
+      text,
+      images,
+      this.baseSystemPrompt,
+      this.baseSystemPromptOptions,
+    );
+    this.systemPromptOverride = result?.systemPrompt;
+    this.agent.state.systemPrompt = this.systemPromptOverride ?? this.baseSystemPrompt;
+    return result?.messages?.map(createCustomMessage) ?? [];
   }
 
   private async tryExecuteExtensionCommand(text: string): Promise<boolean> {

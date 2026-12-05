@@ -213,21 +213,23 @@ export function createEmbeddedModelState(
           }
           return undefined;
         case "message_end": {
-          recordPendingUsage(message.usage);
-          preserveAssistantUsage(message, pending);
-          if (pending?.usageReport || hasNonzeroUsage(pending)) {
-            lastUsage = { ...pending };
+          if (!evt.recovered) {
+            recordPendingUsage(message.usage);
+            preserveAssistantUsage(message, pending);
+            if (pending?.usageReport || hasNonzeroUsage(pending)) {
+              lastUsage = { ...pending };
+            }
+            recordModelUsage(pending);
+            runBestEffortCallback({
+              label: "model usage observation",
+              log,
+              callback: () =>
+                params.onModelUsage?.(pending, {
+                  responseId: message.responseId,
+                  turnId: message.turnId,
+                }),
+            });
           }
-          recordModelUsage(pending);
-          runBestEffortCallback({
-            label: "model usage observation",
-            log,
-            callback: () =>
-              params.onModelUsage?.(pending, {
-                responseId: message.responseId,
-                turnId: message.turnId,
-              }),
-          });
           pending = undefined;
           // Context-engine projection can later mutate transcript objects; retain this run's result.
           const { snapshot, reasoning } = snapshotAssistantMessage(message);

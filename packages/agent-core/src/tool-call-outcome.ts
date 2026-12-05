@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@openclaw/llm-core";
 import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
+import type { AgentDurableCursor } from "./agent-durability.js";
 import type {
   ExecutedToolCallOutcome,
   PreparedToolCall,
@@ -33,6 +34,7 @@ type ToolOutcomeContext = {
   config: Pick<AgentLoopConfig, "afterToolCall" | "afterToolOutcome">;
   isLocalError?: AgentCoreStreamRuntimeDeps["isLocalError"];
   signal: AbortSignal | undefined;
+  durability?: AgentDurableCursor;
   repeatNotes?: readonly ToolRepeatVerdict[];
 };
 
@@ -195,6 +197,9 @@ export async function finalizeToolCallOutcome(
         isError: true,
       };
     }
+  }
+  if (outcome.result.terminate) {
+    await batch.durability?.terminal(batch.assistantMessage, outcome.toolCall.id);
   }
   const note = batch.repeatNotes?.find((entry) => entry.toolCallId === outcome.toolCall.id);
   return note ? { ...outcome, result: appendToolRepeatNote(outcome.result, note) } : outcome;

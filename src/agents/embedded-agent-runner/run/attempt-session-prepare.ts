@@ -164,6 +164,17 @@ export async function prepareEmbeddedAttemptAgentSession(input: {
   installAttemptOnDemandToolLoader(deferredToolInput);
 
   const { session: activeSession } = await createAgentSession({
+    nativeDurability:
+      attempt.config?.agents?.defaults?.experimental?.nativeDurability === true
+        ? {
+            runId: attempt.runId,
+            ...(attempt.inputProvenance?.kind === "internal_system" &&
+            attempt.inputProvenance.sourceTool === "restart" &&
+            attempt.inputProvenance.runId
+              ? { recoverRunId: attempt.inputProvenance.runId }
+              : {}),
+          }
+        : undefined,
     systemPrompt: input.initialSystemPrompt.trim(),
     cwd: input.effectiveCwd,
     modelRegistry: attempt.modelRegistry,

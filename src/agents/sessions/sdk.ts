@@ -1,7 +1,11 @@
 /** Assembles an agent session from the run owner's selected model and prepared resources. */
 import { markModelPayloadObserver } from "@openclaw/ai/internal/model-request-body";
 import { clampThinkingLevel } from "@openclaw/ai/internal/runtime";
-import { setInternalToolRepeatPolicy } from "../../../packages/agent-core/src/internal-hooks.js";
+import {
+  setInternalAgentDurability,
+  setInternalToolRepeatPolicy,
+} from "../../../packages/agent-core/src/internal-hooks.js";
+import { createNativeDurabilityJournal } from "../../config/sessions/native-execution-checkpoint.js";
 import { sameSessionTranscriptTargetBinding } from "../../config/sessions/transcript-target-binding.js";
 import type { SessionMetadataCommit } from "../../config/sessions/transcript-write-context-store.js";
 import {
@@ -10,6 +14,7 @@ import {
   withSessionTranscriptWriteAssertion,
 } from "../../config/sessions/transcript-write-context.js";
 import type { Model } from "../../llm/types.js";
+import { resolveExplicitIncognitoAgentSqliteTarget } from "../../state/openclaw-agent-db.paths.js";
 import { sanitizeCompactionReplayMessages } from "../compaction-replay.js";
 import {
   Agent,
@@ -32,6 +37,8 @@ export interface CreateAgentSessionOptions extends Omit<
   AgentSessionConfig,
   "agent" | "cwd" | "extensionRunnerRef" | "allowedToolNames"
 > {
+  /** Opt-in native tool-batch recovery; persistent sessions only, never incognito. */
+  nativeDurability?: { runId: string; recoverRunId?: string };
   /** Host repeat-guard policy from `tools.loopDetection`; omitted means enabled. */
   toolRepeatPolicy?: Parameters<typeof setInternalToolRepeatPolicy>[1];
   /** Execution directory; defaults to the prepared session's directory. */
@@ -199,6 +206,16 @@ export async function createAgentSession(
   });
   if (options.toolRepeatPolicy) {
     setInternalToolRepeatPolicy(agent, options.toolRepeatPolicy);
+  }
+  if (
+    options.nativeDurability &&
+    initialTarget &&
+    !resolveExplicitIncognitoAgentSqliteTarget(initialTarget.storePath, initialTarget)
+  ) {
+    setInternalAgentDurability(
+      agent,
+      createNativeDurabilityJournal(sessionManager, options.nativeDurability),
+    );
   }
 
   let metadataCommit: SessionMetadataCommit | undefined;

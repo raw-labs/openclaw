@@ -29,6 +29,7 @@ export const AGENT_MODEL_FIELD_LABELS: Record<string, string> = {
   "agents.defaults.decisionModel": "Decision Model",
   "agents.defaults.experimental.decisionAssistance": "Decision Assistance (Experimental)",
   "agents.defaults.experimental.usageRankedToolIndex": "Usage-ranked Tool Index (Experimental)",
+  "agents.defaults.experimental.nativeDurability": "Native Tool-Batch Recovery (Experimental)",
   "agents.entries.*.decisionModel": "Agent Decision Model",
   "agents.defaults.imageModel.primary": "Image Model",
   "agents.defaults.imageModel.fallbacks": "Image Model Fallbacks",

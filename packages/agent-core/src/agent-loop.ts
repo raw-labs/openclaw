@@ -1,5 +1,15 @@
 import type { AssistantMessage, ToolResultMessage } from "@openclaw/llm-core";
-import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
+import {
+  AgentDurableCursor,
+  type InternalAgentCheckpoint,
+  isAgentDurabilityFailure,
+  sameDurableAssistant,
+} from "./agent-durability.js";
+import {
+  emitRecoveredAssistant,
+  recoverDurableRound,
+  type RecoveredDurableRound,
+} from "./agent-loop-recovery.js";
 import { guardToolRepeatBatch } from "./agent-loop-repeat-batch.js";
 import * as runTools from "./agent-loop-run-tools.js";
 import {
@@ -8,19 +18,16 @@ import {
   getSteeringAtCheckpoint,
 } from "./agent-loop-steering.js";
 import {
-  prepareToolCallExecution,
-  prepareResolvedToolCall,
   launchParallelToolCalls,
   type ToolPlanState,
   type FinalizedToolCallEntry,
   type ReadyPreparedToolCall,
   type StartedToolCall,
-  type PreparedToolCall,
   type ExecutedToolCallOutcome,
 } from "./agent-loop-tool-execution.js";
+import { prepareToolCallEntry, resolveToolCallTool } from "./agent-loop-tool-preparation.js";
 import {
   emitToolResultMessage,
-  emitToolExecutionStart,
   emitToolExecutionEnd,
   streamAgentResponse,
   type AgentEventSink,
@@ -28,8 +35,10 @@ import {
   type ExecutedToolCallBatch,
 } from "./agent-stream-response.js";
 import { TranscriptNotContinuableError } from "./errors.js";
+import { uuidv7 } from "./harness/session/uuid.js";
 import {
   getInternalBeforeRequest,
+  getInternalAgentDurability,
   getInternalToolTurnInputScope,
   getInternalSteeringQueueObserver,
   type InternalBeforeRequestHook,
@@ -47,19 +56,14 @@ import {
 import {
   completeUnstartedToolCall,
   completeStartedToolCall,
-  finalizeToolCallOutcome,
-  finalizeExecutedToolCall,
-  immediateToolCallError,
   hidesToolCallFromChannelProgress,
   type ResolvedToolCallOutcome,
   type FinalizedToolCallOutcome,
-  type ImmediateToolCallOutcome,
 } from "./tool-call-outcome.js";
 import { captureAgentToolInputScope } from "./tool-execution-context.js";
 import {
   TOOL_REPEAT_LIMIT_CODE,
   createToolRepeatState,
-  createToolRepeatStopResult,
   formatToolRepeatStopMessage,
   resetToolRepeatState,
   type ToolRepeatState,
@@ -88,11 +92,45 @@ export async function runAgentLoop(
   prompts: AgentMessage[],
   context: AgentContext,
   config: AgentLoopConfig,
-  emit: AgentEventSink,
+  sink: AgentEventSink,
   signal?: AbortSignal,
   streamFn?: StreamFn,
   runtime?: AgentCoreStreamRuntimeDeps,
+  resume: boolean | InternalAgentCheckpoint = false,
 ): Promise<AgentMessage[]> {
+  const hostIsLocalError = runtime?.isLocalError;
+  const isLocalError = (error: unknown) =>
+    isAgentDurabilityFailure(error) || hostIsLocalError?.(error) === true;
+  const journal = getInternalAgentDurability(config);
+  const durability = journal ? new AgentDurableCursor(journal) : undefined;
+  const saved = resume ? await durability?.load(resume === true ? undefined : resume) : undefined;
+  if (resume && !saved) {
+    throw new Error("No agent execution checkpoint to resume");
+  }
+  let emit = sink;
+  const originalEmit = sink;
+  if (durability) {
+    emit = async (event) => {
+      const preserve =
+        signal?.aborted &&
+        (isTurnHandoffAbort(signal) || journal?.preserveOnAbort?.(signal.reason) === true);
+      if (
+        !preserve &&
+        event.type === "message_end" &&
+        event.message.role === "assistant" &&
+        !event.recovered
+      ) {
+        if (!event.message.responseId?.trim() && !event.message.turnId?.trim()) {
+          event.message.turnId = uuidv7();
+        }
+        await durability.response(event.message);
+      }
+      if (!preserve && event.type === "agent_end") {
+        await durability.complete();
+      }
+      await originalEmit(event);
+    };
+  }
   const newMessages: AgentMessage[] = [];
   const repeatState = config.toolRepeatState ?? createToolRepeatState();
   const state = { context: { ...context, messages: [...context.messages] } };
@@ -100,6 +138,18 @@ export async function runAgentLoop(
   const inputPrompts = prompts.filter((message) => !isOpenClawSystemUpdateMessage(message));
   await emit({ type: "agent_start" });
   await emit({ type: "turn_start" });
+  if (saved?.phase === "complete") {
+    const answer = saved.answer;
+    if (answer) {
+      const persisted = state.context.messages.findLast((item) =>
+        sameDurableAssistant(item, answer),
+      );
+      const message = await emitRecoveredAssistant(answer, persisted, originalEmit);
+      await originalEmit({ type: "turn_end", message, toolResults: [] });
+    }
+    await emit({ type: "agent_end", messages: answer ? [answer] : [] });
+    return [];
+  }
   await commitInputMessages(inputPrompts, state.context, config, emit, newMessages, () =>
     resetToolRepeatState(repeatState),
   );
@@ -109,6 +159,7 @@ export async function runAgentLoop(
     await emit({ type: "agent_end", messages: [] });
     return [];
   }
+  const recoveryPlan: ToolPlanState = { executionStarted: false };
   return runLoop(
     state,
     newMessages,
@@ -116,9 +167,33 @@ export async function runAgentLoop(
     signal,
     emit,
     streamFn,
-    runtime,
+    runtime ? { ...runtime, isLocalError } : undefined,
     promptContext,
     getInternalBeforeRequest(config),
+    durability,
+    saved
+      ? await recoverDurableRound(
+          saved,
+          state.context,
+          emit,
+          newMessages,
+          (message, pending, hasReceipts) =>
+            executeToolCalls(
+              state.context,
+              message,
+              config,
+              signal,
+              emit,
+              repeatState,
+              recoveryPlan,
+              pending,
+              undefined,
+              hasReceipts,
+              isLocalError,
+              durability,
+            ),
+        )
+      : undefined,
   );
 }
 
@@ -155,7 +230,10 @@ async function runLoop(
   runtime?: AgentCoreStreamRuntimeDeps,
   initialPromptContext: AgentMessage[] = [],
   beforeRequest?: InternalBeforeRequestHook,
+  durability?: AgentDurableCursor,
+  initialRecovered?: RecoveredDurableRound,
 ): Promise<AgentMessage[]> {
+  let recovered = initialRecovered;
   let config = initialConfig;
   let promptContext = initialPromptContext;
   let firstTurn = true;
@@ -233,78 +311,94 @@ async function runLoop(
         return newMessages;
       }
 
-      if (prepareContinuation) {
-        const prepare = prepareContinuation;
-        const update = runTools.keepLoaded(await prepare(state.context), state.context);
-        state.context = {
-          ...state.context,
-          systemPrompt: update.systemPrompt,
-          tools: update.tools,
-        };
-        if (await stopIfAborted()) {
-          return newMessages;
+      if (!recovered) {
+        if (prepareContinuation) {
+          const prepare = prepareContinuation;
+          const update = runTools.keepLoaded(await prepare(state.context), state.context);
+          state.context = {
+            ...state.context,
+            systemPrompt: update.systemPrompt,
+            tools: update.tools,
+          };
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        if (beforeRequest) {
+          const requestMessages = await beforeRequest(signal);
+          if (requestMessages?.length) {
+            state.context.messages.push(...requestMessages);
+            newMessages.push(...requestMessages);
+          }
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        // Preparation can admit input after the previous checkpoint. Keep one drained
+        // batch per request so one-at-a-time steering retains its delivery order.
+        if (!injectedMessage) {
+          const steering = getSteeringAtCheckpoint(config);
+          pendingMessages = Array.isArray(steering) ? steering : await steering;
+          await commitPendingMessages();
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
+        }
+
+        const queuedContext =
+          getInternalSteeringQueueObserver(config.getSteeringMessages)?.drainContext?.() ?? [];
+        if (promptContext.length > 0 || queuedContext.length > 0) {
+          pendingMessages = [...promptContext, ...queuedContext];
+          promptContext = [];
+          await commitPendingMessages();
+          if (await stopIfAborted()) {
+            return newMessages;
+          }
         }
       }
-
-      if (beforeRequest) {
-        const requestMessages = await beforeRequest(signal);
-        if (requestMessages?.length) {
-          state.context.messages.push(...requestMessages);
-          newMessages.push(...requestMessages);
-        }
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
-      // Preparation can admit input after the previous checkpoint. Keep one drained
-      // batch per request so one-at-a-time steering retains its delivery order.
-      if (!injectedMessage) {
-        const steering = getSteeringAtCheckpoint(config);
-        pendingMessages = Array.isArray(steering) ? steering : await steering;
-        await commitPendingMessages();
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
-      const queuedContext =
-        getInternalSteeringQueueObserver(config.getSteeringMessages)?.drainContext?.() ?? [];
-      if (promptContext.length > 0 || queuedContext.length > 0) {
-        pendingMessages = [...promptContext, ...queuedContext];
-        promptContext = [];
-        await commitPendingMessages();
-        if (await stopIfAborted()) {
-          return newMessages;
-        }
-      }
-
       const toolPlan: ToolPlanState = { executionStarted: false };
       const streamedSteering = createStreamedSteeringConfig(config);
-      const streamed = await streamAgentResponse(
-        state.context,
-        turnTaint.streamConfig(config),
-        signal,
-        emit,
-        newMessages,
-        (assistantMessage, toolCalls, executionSignal, toolEmit, scheduling) =>
-          executeToolCalls(
+      if (!recovered) {
+        await durability?.request();
+      }
+      const streamed = recovered
+        ? {
+            ...recovered,
+            executedIds: new Set(
+              recovered.batches.flatMap((batch) =>
+                batch.messages.map((message) => message.toolCallId),
+              ),
+            ),
+            continuationRequired: false,
+          }
+        : await streamAgentResponse(
             state.context,
-            assistantMessage,
-            streamedSteering.config,
-            executionSignal,
-            toolEmit,
-            toolRepeatState,
-            toolPlan,
-            toolCalls,
-            scheduling,
-            scheduling.hasUnobservedAsyncToolResults,
-            runtime?.isLocalError,
-          ),
-        turnTaint.markAssistant,
-        streamFn,
-        runtime,
-      );
+            turnTaint.streamConfig(config),
+            signal,
+            emit,
+            newMessages,
+            (assistantMessage, toolCalls, executionSignal, toolEmit, scheduling) =>
+              executeToolCalls(
+                state.context,
+                assistantMessage,
+                streamedSteering.config,
+                executionSignal,
+                toolEmit,
+                toolRepeatState,
+                toolPlan,
+                toolCalls,
+                scheduling,
+                scheduling.hasUnobservedAsyncToolResults,
+                runtime?.isLocalError,
+                durability,
+              ),
+            turnTaint.markAssistant,
+            streamFn,
+            runtime,
+          );
+      recovered = undefined;
       const { message } = streamed;
 
       const providerFailed = message.stopReason === "error" || message.stopReason === "aborted";
@@ -330,6 +424,7 @@ async function runLoop(
               undefined,
               streamed.executedIds.size > 0,
               runtime?.isLocalError,
+              durability,
             )
           : undefined;
       const batches = [...streamed.batches, ...(terminalToolBatch ? [terminalToolBatch] : [])];
@@ -479,6 +574,7 @@ async function executeToolCalls(
   scheduling?: AsyncToolBatchScheduling,
   hasUnobservedAsyncToolResults = false,
   isLocalError?: AgentCoreStreamRuntimeDeps["isLocalError"],
+  durability?: AgentDurableCursor,
 ): Promise<ExecutedToolCallBatch> {
   if (config.completesToolTurn) {
     const inputScope = getInternalToolTurnInputScope(config.completesToolTurn);
@@ -492,6 +588,7 @@ async function executeToolCalls(
     config,
     signal,
     emit,
+    durability,
     resolved: new Map(),
     onParallelStarted: scheduling?.onParallelStarted,
     onTerminalLoop: scheduling?.onTerminalLoop,
@@ -544,6 +641,7 @@ export type ToolBatchContext = {
   onTerminalLoop?: () => void;
   hasUnobservedAsyncToolResults: boolean;
   toolPlan: ToolPlanState;
+  durability?: AgentDurableCursor;
   waitForPrevious?: () => Promise<void>;
   isLocalError?: AgentCoreStreamRuntimeDeps["isLocalError"];
 };
@@ -628,8 +726,13 @@ async function executeToolCallGroups(
       for (const { index, entry, outcome } of launched?.completed ?? []) {
         await settle(index, entry, outcome);
       }
-      const skippedIndex =
-        steeringMessages.length > 0 ? 0 : (launched?.rejected?.index ?? entries.length);
+      // A failed journal write is not a tool outcome. Keep unstarted calls pending
+      // for recovery instead of persisting an admission-error receipt for them.
+      const skippedIndex = isAgentDurabilityFailure(fatal?.error)
+        ? entries.length
+        : steeringMessages.length > 0
+          ? 0
+          : (launched?.rejected?.index ?? entries.length);
       if (steeringMessages.length > 0) {
         for (const entry of entries) {
           if ("kind" in entry) {
@@ -692,6 +795,9 @@ async function executeToolCallGroups(
     if (thrown) {
       throw thrown.error;
     }
+    if (fatal && isAgentDurabilityFailure(fatal.error)) {
+      throw fatal.error;
+    }
     if (steeringMessages.length > 0 || fatal || batch.signal?.aborted) {
       break;
     }
@@ -726,161 +832,6 @@ async function executeToolCallGroups(
     ...resolveToolBatchTermination(finalizedCalls),
     ...(fatal ? { fatal } : {}),
   };
-}
-
-type ValidatedToolCallOutcome = PreparedToolCall | ImmediateToolCallOutcome;
-
-async function prepareToolCallEntry(
-  batch: ToolBatchContext,
-  toolCall: AgentToolCall,
-): Promise<FinalizedToolCallEntry> {
-  const hideFromChannelProgress = hidesToolCallFromChannelProgress(batch, toolCall);
-  await emitToolExecutionStart(batch, toolCall, hideFromChannelProgress);
-  const preparation = await prepareToolCall(batch, toolCall);
-  if (preparation.kind === "immediate") {
-    return await finalizeToolCallOutcome(
-      batch,
-      {
-        toolCall,
-        result: preparation.result,
-        isError: preparation.isError,
-        executionStarted: false,
-        ...(preparation.errorKind ? { errorKind: preparation.errorKind } : {}),
-        ...(hideFromChannelProgress ? { hideFromChannelProgress: true } : {}),
-      },
-      toolCall.arguments,
-    );
-  }
-  const inputQueue = getInternalSteeringQueueObserver(batch.config.getSteeringMessages);
-  const subscribeInput = inputQueue?.subscribe;
-  const execution = await prepareToolCallExecution(
-    preparation,
-    {
-      assistantMessage: batch.assistantMessage,
-      pendingInput:
-        inputQueue && subscribeInput
-          ? { hasPending: () => inputQueue.peek().length > 0, subscribe: subscribeInput }
-          : undefined,
-      toolCall: preparation.toolCall,
-      loadTool: (tool) => runTools.load(batch.currentContext, tool),
-      hasUnobservedAsyncToolResults:
-        batch.hasUnobservedAsyncToolResults ||
-        batch.assistantMessage.content
-          .slice(0, batch.assistantMessage.content.indexOf(toolCall))
-          .some((item) => item.type === "toolCall" && item.async === true),
-    },
-    batch.signal,
-    batch.emit,
-    batch.isLocalError,
-    batch.config.toolInterruptions,
-  );
-  return execution.kind === "immediate"
-    ? await finalizeExecutedToolCall(batch, preparation, execution.outcome, preparation.args)
-    : { ...preparation, execution };
-}
-
-async function resolveToolCallTool(
-  batch: ToolBatchContext,
-  toolCall: AgentToolCall,
-): Promise<ResolvedToolCallOutcome> {
-  const cached = batch.resolved.get(toolCall);
-  if (cached) {
-    return cached;
-  }
-  let resolution: ResolvedToolCallOutcome;
-  try {
-    let tool = batch.currentContext.tools?.find((t) => t.name === toolCall.name);
-    if (!tool) {
-      const resolvedTool = await batch.config.resolveDeferredTool?.(
-        {
-          assistantMessage: batch.assistantMessage,
-          toolCall,
-          context: batch.currentContext,
-        },
-        batch.signal,
-      );
-      // Keep execution and lifecycle/audit identity aligned with the original model call.
-      if (resolvedTool && resolvedTool.name !== toolCall.name) {
-        throw new Error(
-          `Deferred tool resolver returned "${resolvedTool.name}" for requested "${toolCall.name}"`,
-        );
-      }
-      tool = runTools.append(batch.currentContext, resolvedTool);
-    }
-    resolution = { kind: "resolved", ...(tool ? { tool } : {}) };
-  } catch (error) {
-    if (batch.isLocalError?.(error)) {
-      throw error;
-    }
-    resolution = { kind: "error", error };
-  }
-  batch.resolved.set(toolCall, resolution);
-  return resolution;
-}
-
-async function prepareToolCall(
-  batch: ToolBatchContext,
-  toolCall: AgentToolCall,
-): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
-  if (batch.signal?.aborted) {
-    return immediateToolCallError("Operation aborted");
-  }
-  const repeat = batch.repeatBlocks?.get(toolCall);
-  if (repeat) {
-    return { kind: "immediate", isError: true, result: createToolRepeatStopResult(repeat) };
-  }
-  const validation = await validateToolCall(batch, toolCall);
-  if (validation.kind === "immediate") {
-    return validation;
-  }
-  const { args: validatedArgs } = validation;
-
-  try {
-    if (batch.config.beforeToolCall) {
-      const beforeResult = await batch.config.beforeToolCall(
-        {
-          assistantMessage: batch.assistantMessage,
-          toolCall,
-          args: validatedArgs,
-          context: batch.currentContext,
-        },
-        batch.signal,
-      );
-      if (batch.signal?.aborted) {
-        return immediateToolCallError("Operation aborted");
-      }
-      if (beforeResult?.block) {
-        return immediateToolCallError(beforeResult.reason || "Tool execution was blocked");
-      }
-    }
-    if (batch.signal?.aborted) {
-      return immediateToolCallError("Operation aborted");
-    }
-    return validation;
-  } catch (error) {
-    if (batch.isLocalError?.(error)) {
-      throw error;
-    }
-    return immediateToolCallError(coerceErrorMessage(error));
-  }
-}
-
-async function validateToolCall(
-  batch: ToolBatchContext,
-  toolCall: AgentToolCall,
-): Promise<ValidatedToolCallOutcome> {
-  const resolution = await resolveToolCallTool(batch, toolCall);
-  if (resolution.kind === "error") {
-    return immediateToolCallError(
-      batch.signal?.aborted ? "Operation aborted" : coerceErrorMessage(resolution.error),
-    );
-  }
-  const tool = resolution.tool;
-  if (!tool) {
-    return immediateToolCallError(`Tool ${toolCall.name} not found`, "unknown-tool");
-  }
-
-  return prepareResolvedToolCall(tool, toolCall);
 }
 
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

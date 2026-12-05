@@ -1,3 +1,4 @@
+import type { InternalAgentDurability } from "./agent-durability.js";
 import type {
   AgentLoopConfig,
   AgentMessage,
@@ -5,6 +6,8 @@ import type {
   AgentToolUpdateCallback,
   ToolResultContentSource,
 } from "./types.js";
+
+export type { InternalAgentDurability } from "./agent-durability.js";
 
 type InternalToolRepeatPolicy = {
   enabled: boolean;
@@ -256,4 +259,20 @@ export function acknowledgeInternalToolResult(value: object): void {
   }
   toolResultAcknowledgementByValue.delete(value);
   acknowledge();
+}
+
+const durabilityByOwner = new WeakMap<object, InternalAgentDurability>();
+/** Attach the transcript owner's durable execution journal to an Agent or loop config. */
+export function setInternalAgentDurability(
+  owner: object,
+  journal: InternalAgentDurability | undefined,
+): void {
+  if (journal) {
+    durabilityByOwner.set(owner, journal);
+  } else {
+    durabilityByOwner.delete(owner);
+  }
+}
+export function getInternalAgentDurability(owner: object): InternalAgentDurability | undefined {
+  return durabilityByOwner.get(owner);
 }

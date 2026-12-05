@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { AgentDurabilityError } from "../../packages/agent-core/src/agent-durability.js";
 import { createAgentRunStaleLifecycleError } from "../infra/agent-lifecycle-error.js";
 import { diagnosticErrorFailureKind } from "../infra/diagnostic-error-metadata.js";
 import { attachErrorDiagnostic, formatErrorMessageForDisplay } from "../infra/error-diagnostics.js";
@@ -606,6 +607,13 @@ describe("buildFailoverRemediationHint", () => {
 });
 
 describe("isNonProviderRuntimeCoordinationError", () => {
+  it("does not rotate providers after a native execution checkpoint fails", () => {
+    const failure = new AgentDurabilityError(new Error("commit rejected"));
+    expectCoordination(failure);
+    expect(isNonProviderRuntimeCoordinationError(new Error("wrapper", { cause: failure }))).toBe(
+      true,
+    );
+  });
   it("keeps native PostgreSQL cancellation out of provider fallback after actor projection", () => {
     const native = decodePostgresError({
       name: "error",

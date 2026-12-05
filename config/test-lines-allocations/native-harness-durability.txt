@@ -1,0 +1,6 @@
+# Native tool-batch recovery: core transitions, SQLite lifecycle and write-cost
+# checks, large Unicode/chunk failure cases, eight monkey schedules, and six real
+# Gateway crash/retirement scenarios, PostgreSQL fault/chunk proof and shared
+# six-case Gateway engine qualification; recovery adoption and terminal projection.
+# +1739 net test lines; 400 ordinary +1339 (includes classifier regression).
+1339

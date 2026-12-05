@@ -84,6 +84,7 @@ export const AgentDefaultsBaseSchema = z.strictObject({
       /** Global opt-in for automatic Decision experiments; model selection is separate. */
       decisionAssistance: z.boolean().optional(),
       usageRankedToolIndex: z.boolean().optional(),
+      nativeDurability: z.boolean().optional(),
       localModelLean: z.boolean().optional(),
     })
     .optional(),
