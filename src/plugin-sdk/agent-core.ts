@@ -1,4 +1,3 @@
-import { AgentDurabilityError } from "../../packages/agent-core/src/agent-durability.js";
 import {
   Agent as CoreAgent,
   type AgentOptions as CoreAgentOptions,
@@ -13,7 +12,7 @@ import { completeSimple, streamSimple } from "./llm.js";
 /** Runtime adapter that lets the package agent-core use OpenClaw LLM helpers. */
 export const openClawAgentCoreRuntime = {
   isLocalError: (error: unknown) => {
-    if (error instanceof AgentDurabilityError || isLocalStorageOutcomeError(error)) {
+    if (isLocalStorageOutcomeError(error)) {
       return true;
     }
     try {

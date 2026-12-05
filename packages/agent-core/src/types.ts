@@ -541,7 +541,7 @@ export type AgentEvent =
       message: AssistantMessage;
       assistantMessageEvent: AssistantMessageEvent;
     }
-  | { type: "message_end"; message: AgentMessage }
+  | { type: "message_end"; message: AgentMessage; recovered?: true }
   | {
       type: "tool_execution_start";
       toolCallId: string;

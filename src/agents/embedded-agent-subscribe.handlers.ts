@@ -83,7 +83,7 @@ export function createEmbeddedAgentSessionEventHandler(ctx: EmbeddedAgentSubscri
         );
       }
       bindAgentAssistantSource(evt.message, assistantSource);
-      if (evt.type === "message_end" && assistantReplyToId) {
+      if (evt.type === "message_end" && !evt.recovered && assistantReplyToId) {
         // Native persistence follows synchronous emit, before queued handlers can settle.
         evt.message.openclawDelivery = {
           ...evt.message.openclawDelivery,

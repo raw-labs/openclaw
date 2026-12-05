@@ -325,6 +325,14 @@ export abstract class AgentSessionBase {
     prepareToolResult: () => boolean,
     hasExtensionHandlers?: boolean,
   ): Promise<void> {
+    if (event.type === "message_end" && event.recovered) {
+      // The transcript already owns this message. Publish its terminal projection only.
+      if (event.message.role === "assistant") {
+        this.lastAssistantMessage = event.message;
+      }
+      this.emit(event);
+      return;
+    }
     if (event.type === "agent_start") {
       this.lastAssistantEntryId = undefined;
       this.turnIndex = 0;

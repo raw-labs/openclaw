@@ -21,7 +21,6 @@ import {
   startToolCalls,
   user,
 } from "./agent-loop.test-support.js";
-import { Agent } from "./agent.js";
 import {
   isSyntheticMissingToolResult,
   makeMissingToolResult,
@@ -239,9 +238,17 @@ describe("native agent execution checkpoints", () => {
       ...makeAssistantMessage([{ type: "text", text: "saved final" }]),
       turnId: "answer",
     };
-    for (const complete of [false, true]) {
+    for (const [complete, persisted] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ]) {
       const stream = vi.fn();
-      const agent = new Agent({ initialState: { model, messages: [user()] }, streamFn: stream });
+      const { agent, events } = captureAgent([], {
+        initialState: { model, messages: persisted ? [user(), answer] : [user()] },
+        streamFn: stream,
+      });
       const state = journal(
         complete
           ? { phase: "complete", answer }
@@ -252,6 +259,14 @@ describe("native agent execution checkpoints", () => {
       );
       setInternalAgentDurability(agent, state);
       await agent.resume();
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "message_end",
+          message: answer,
+          ...(persisted ? { recovered: true } : {}),
+        }),
+      );
+      expect(events).toContainEqual(expect.objectContaining({ type: "turn_end", message: answer }));
       expect(stream).not.toHaveBeenCalled();
       expect(agent.state.messages.filter((message) => message.role === "assistant")).toEqual([
         answer,

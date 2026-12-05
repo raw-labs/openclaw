@@ -1,4 +1,5 @@
 import type { AssistantHistoryMessage, AssistantMessage } from "@openclaw/llm-core";
+import { collectNestedErrorCandidates } from "@openclaw/normalization-core/error-coercion";
 import { resolveAgentAssistantTurnId } from "./tool-execution-context.js";
 import type { AgentMessage } from "./types.js";
 
@@ -28,10 +29,24 @@ export class AgentDurabilityError extends Error {
 
 /** Local persistence failures must never become transcript tool-result receipts. */
 export function isAgentDurabilityFailure(error: unknown): boolean {
-  return (
-    error instanceof AgentDurabilityError ||
-    (error instanceof AggregateError && error.errors.some(isAgentDurabilityFailure))
+  return collectNestedErrorCandidates(error).some(
+    (candidate) => candidate instanceof AgentDurabilityError,
   );
+}
+
+/** Establish the replacement run's identity before any recovery work can await. */
+export async function adoptAgentCheckpoint(
+  journal: InternalAgentDurability,
+): Promise<InternalAgentCheckpoint | undefined> {
+  try {
+    const saved = await journal.load();
+    if (saved) {
+      await journal.commit({ kind: "adopt" });
+    }
+    return saved;
+  } catch (error) {
+    throw new AgentDurabilityError(error);
+  }
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -66,13 +81,14 @@ function isLiveAssistant(message: AssistantHistoryMessage): message is Assistant
 /** Incremental loop facts; the transcript adapter owns encoding and payload storage. */
 export type InternalAgentTransition =
   | { kind: "request" }
+  | { kind: "adopt" }
   | { kind: "response"; assistant: AssistantMessage }
   | { kind: "start" | "terminal"; batch: number; callId: string }
   | { kind: "complete" };
 
 export function parseInternalAgentTransition(value: unknown): InternalAgentTransition {
   if (record(value)) {
-    if (value.kind === "request" || value.kind === "complete") {
+    if (value.kind === "request" || value.kind === "complete" || value.kind === "adopt") {
       return { kind: value.kind };
     }
     if (value.kind === "response" && assistant(value.assistant)) {
@@ -101,6 +117,9 @@ export function applyInternalAgentTransition(
   }
   if (!state) {
     throw new Error("Missing native execution request boundary");
+  }
+  if (event.kind === "adopt") {
+    return state;
   }
   if (event.kind === "complete") {
     const answer = state.phase === "complete" ? state.answer : state.batches.at(-1)?.assistant;
@@ -165,13 +184,13 @@ export class AgentDurableCursor {
   private pending: Promise<void> = Promise.resolve();
   constructor(private readonly journal: InternalAgentDurability) {}
 
-  async load(): Promise<InternalAgentCheckpoint | undefined> {
+  async load(saved?: InternalAgentCheckpoint): Promise<InternalAgentCheckpoint | undefined> {
     try {
-      const saved = await this.journal.load();
-      this.checkpoint = saved ? structuredClone(saved) : undefined;
-      return saved;
+      const checkpoint = saved ?? (await adoptAgentCheckpoint(this.journal));
+      this.checkpoint = checkpoint ? structuredClone(checkpoint) : undefined;
+      return checkpoint;
     } catch (error) {
-      throw new AgentDurabilityError(error);
+      throw error instanceof AgentDurabilityError ? error : new AgentDurabilityError(error);
     }
   }
 

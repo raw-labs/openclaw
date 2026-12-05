@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { AgentDurabilityError } from "../../packages/agent-core/src/agent-durability.js";
 import { createAgentRunStaleLifecycleError } from "../infra/agent-lifecycle-error.js";
 import { diagnosticErrorFailureKind } from "../infra/diagnostic-error-metadata.js";
 import { attachErrorDiagnostic, formatErrorMessageForDisplay } from "../infra/error-diagnostics.js";
@@ -607,9 +608,7 @@ describe("buildFailoverRemediationHint", () => {
 
 describe("isNonProviderRuntimeCoordinationError", () => {
   it("does not rotate providers after a native execution checkpoint fails", () => {
-    const failure = Object.assign(new Error("Could not commit the agent execution checkpoint"), {
-      name: "AgentDurabilityError",
-    });
+    const failure = new AgentDurabilityError(new Error("commit rejected"));
     expectCoordination(failure);
     expect(isNonProviderRuntimeCoordinationError(new Error("wrapper", { cause: failure }))).toBe(
       true,

@@ -72,7 +72,7 @@ path unless there is a later matching checkpoint. Incognito sessions do not inst
 the cursor; restart/handoff aborts retain its last execution boundary.
 
 The journal has one initial format (`format: 1`) with explicit request, response,
-start, terminal, complete, and payload record kinds. The loop commits transitions,
+start, terminal, complete, adoption, and payload record kinds. The loop commits transitions,
 not full execution snapshots. Each new assistant fragment is serialized once;
 start and terminal records reference its batch index and call ID. Completion
 references the latest response through the journal rather than copying its body.
@@ -92,8 +92,10 @@ existing transcript writer still impose practical limits; payloads are not unlim
 Recovery traverses the selected transcript ancestry back to the current request
 boundary instead of allocating and scanning the entire branch. It checks every
 transition link, session/run binding, and intervening reset/compaction boundary.
-Recovered runs link to their committed predecessor rather than snapshotting the
-recovered state again. This bounds journal traversal to the active execution
+Recovered runs commit an adoption link to their predecessor before preparing
+recovered tools rather than snapshotting the state again. Turn-local extension
+prompt preparation is rebuilt from the retained user input; existing extension
+messages are not appended a second time. This bounds journal traversal to the active execution
 suffix; it does not change the session owner's upstream transcript hydration or
 promise constant-memory recovery of an arbitrarily large active response.
 

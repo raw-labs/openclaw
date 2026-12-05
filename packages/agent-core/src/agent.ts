@@ -9,7 +9,7 @@ import type {
   ThinkingBudgets,
   Transport,
 } from "@openclaw/llm-core";
-import { isAgentDurabilityFailure } from "./agent-durability.js";
+import { isAgentDurabilityFailure, type InternalAgentCheckpoint } from "./agent-durability.js";
 import { runAgentLoop } from "./agent-loop.js";
 import { TranscriptNotContinuableError } from "./errors.js";
 import {
@@ -423,16 +423,16 @@ export class Agent {
   }
 
   /** Resume a saved native execution boundary, without inventing a new user input. */
-  async resume(): Promise<void> {
+  async resume(checkpoint?: InternalAgentCheckpoint): Promise<void> {
     if (!getInternalAgentDurability(this)) {
       throw new Error("Agent resume requires an execution journal");
     }
-    await this.runPromptMessages([], { resume: true });
+    await this.runPromptMessages([], { resume: checkpoint ?? true });
   }
 
   private async runPromptMessages(
     messages: AgentMessage[],
-    options: { skipInitialSteeringPoll?: boolean; resume?: boolean } = {},
+    options: { skipInitialSteeringPoll?: boolean; resume?: true | InternalAgentCheckpoint } = {},
   ): Promise<void> {
     if (this.activeRun) {
       throw new Error("Agent is already processing.");
@@ -619,9 +619,11 @@ export class Agent {
         ) {
           this.mutableState.streamingMessage = undefined;
         }
-        this.mutableState.messages.push(event.message);
-        this.steeringQueue.commit(event.message);
-        this.followUpQueue.commit(event.message);
+        if (!event.recovered) {
+          this.mutableState.messages.push(event.message);
+          this.steeringQueue.commit(event.message);
+          this.followUpQueue.commit(event.message);
+        }
         break;
 
       case "tool_execution_start":

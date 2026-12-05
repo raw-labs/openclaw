@@ -1,10 +1,15 @@
 import type { AssistantMessage, ToolResultMessage } from "@openclaw/llm-core";
 import {
   AgentDurableCursor,
+  type InternalAgentCheckpoint,
   isAgentDurabilityFailure,
   sameDurableAssistant,
 } from "./agent-durability.js";
-import { recoverDurableRound, type RecoveredDurableRound } from "./agent-loop-recovery.js";
+import {
+  emitRecoveredAssistant,
+  recoverDurableRound,
+  type RecoveredDurableRound,
+} from "./agent-loop-recovery.js";
 import { guardToolRepeatBatch } from "./agent-loop-repeat-batch.js";
 import * as runTools from "./agent-loop-run-tools.js";
 import {
@@ -91,11 +96,14 @@ export async function runAgentLoop(
   signal?: AbortSignal,
   streamFn?: StreamFn,
   runtime?: AgentCoreStreamRuntimeDeps,
-  resume = false,
+  resume: boolean | InternalAgentCheckpoint = false,
 ): Promise<AgentMessage[]> {
+  const hostIsLocalError = runtime?.isLocalError;
+  const isLocalError = (error: unknown) =>
+    isAgentDurabilityFailure(error) || hostIsLocalError?.(error) === true;
   const journal = getInternalAgentDurability(config);
   const durability = journal ? new AgentDurableCursor(journal) : undefined;
-  const saved = resume ? await durability?.load() : undefined;
+  const saved = resume ? await durability?.load(resume === true ? undefined : resume) : undefined;
   if (resume && !saved) {
     throw new Error("No agent execution checkpoint to resume");
   }
@@ -106,16 +114,21 @@ export async function runAgentLoop(
       const preserve =
         signal?.aborted &&
         (isTurnHandoffAbort(signal) || journal?.preserveOnAbort?.(signal.reason) === true);
-      if (!preserve && event.type === "message_end" && event.message.role === "assistant") {
+      if (
+        !preserve &&
+        event.type === "message_end" &&
+        event.message.role === "assistant" &&
+        !event.recovered
+      ) {
         if (!event.message.responseId?.trim() && !event.message.turnId?.trim()) {
           event.message.turnId = uuidv7();
         }
         await durability.response(event.message);
       }
-      await originalEmit(event);
       if (!preserve && event.type === "agent_end") {
         await durability.complete();
       }
+      await originalEmit(event);
     };
   }
   const newMessages: AgentMessage[] = [];
@@ -127,11 +140,14 @@ export async function runAgentLoop(
   await emit({ type: "turn_start" });
   if (saved?.phase === "complete") {
     const answer = saved.answer;
-    if (answer && !state.context.messages.some((item) => sameDurableAssistant(item, answer))) {
-      await originalEmit({ type: "message_start", message: answer });
-      await originalEmit({ type: "message_end", message: answer });
+    if (answer) {
+      const persisted = state.context.messages.findLast((item) =>
+        sameDurableAssistant(item, answer),
+      );
+      const message = await emitRecoveredAssistant(answer, persisted, originalEmit);
+      await originalEmit({ type: "turn_end", message, toolResults: [] });
     }
-    await emit({ type: "agent_end", messages: saved.answer ? [saved.answer] : [] });
+    await emit({ type: "agent_end", messages: answer ? [answer] : [] });
     return [];
   }
   await commitInputMessages(inputPrompts, state.context, config, emit, newMessages, () =>
@@ -151,7 +167,7 @@ export async function runAgentLoop(
     signal,
     emit,
     streamFn,
-    runtime,
+    runtime ? { ...runtime, isLocalError } : undefined,
     promptContext,
     getInternalBeforeRequest(config),
     durability,
@@ -173,7 +189,7 @@ export async function runAgentLoop(
               pending,
               undefined,
               hasReceipts,
-              runtime?.isLocalError,
+              isLocalError,
               durability,
             ),
         )

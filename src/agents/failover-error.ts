@@ -4,6 +4,7 @@ import {
   readStringField,
 } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { isAgentDurabilityFailure } from "../../packages/agent-core/src/agent-durability.js";
 import { isChannelRunAuthorizationError } from "../channels/message-access/run-authorization-error.js";
 import { formatCliCommand } from "../cli/command-format.js";
 import { isSqliteTranscriptMutationConflict } from "../config/sessions/session-mutation-conflict-error.js";
@@ -61,7 +62,6 @@ const MAX_FAILOVER_CAUSE_DEPTH = 25;
 const MISSING_TOOL_RESULT_REASON = "missing_tool_result";
 const MISSING_TOOL_RESULT_TEXT_RE = /native Codex tool\.call without a matching tool\.result/i;
 const RUNTIME_COORDINATION_ERROR_NAMES = new Set([
-  "AgentDurabilityError",
   "CodexNodeExecServerDisconnectedError",
   "GatewayDrainingError",
   "NodeRunnerUpdateRequiredError",
@@ -316,7 +316,11 @@ function hasStaleAgentRunLifecycleFailure(err: unknown): boolean {
 }
 
 function hasRuntimeCoordinationFailure(err: unknown): boolean {
-  if (isChannelRunAuthorizationError(err) || isLocalStorageOutcomeError(err)) {
+  if (
+    isAgentDurabilityFailure(err) ||
+    isChannelRunAuthorizationError(err) ||
+    isLocalStorageOutcomeError(err)
+  ) {
     return true;
   }
   return collectErrorGraphCandidates(err, resolveNestedErrors).some(

@@ -85,6 +85,55 @@ it("reopens SQLite checkpoints and resumes only unstarted effects through the na
   });
 });
 
+it("establishes replacement custody before extension preparation and restores its prompt override", async () => {
+  await withSessionState("native-adopt-before-preparation", async ({ state, scope }) => {
+    await withSelectedTranscriptReader(scope, async () => {
+      const manager = await SessionManager.openAsync(scope, state.workspaceDir);
+      const cursor = new AgentDurableCursor(
+        createNativeDurabilityJournal(manager, { runId: "original" }),
+      );
+      await manager.appendMessageAsync({ role: "user", content: "Original task", timestamp: 1 });
+      await cursor.request();
+      const assistant = createAssistant(
+        testModel,
+        [{ type: "toolCall", id: "pending", name: "effect", arguments: {} }],
+        "toolUse",
+      );
+      await cursor.response(assistant);
+      await manager.appendMessageAsync(assistant);
+      const execute = vi.fn(async () => ({ content: [], details: {} }));
+      const tools = [{ ...createStubTool("effect"), execute }];
+      const observed = vi.fn();
+      const recovering = await createTestSession({
+        sessionManager: await SessionManager.openAsync(scope, state.workspaceDir),
+        nativeDurability: { runId: "first-recovery", recoverRunId: "original" },
+        customTools: tools,
+        extension: (api) => {
+          api.on("before_agent_start", async (event) => {
+            const reopened = await SessionManager.openAsync(scope, state.workspaceDir);
+            observed(
+              await createNativeDurabilityJournal(reopened, {
+                runId: "next",
+                recoverRunId: "first-recovery",
+              }).load(),
+            );
+            expect(event.prompt).toBe("Original task");
+            return { systemPrompt: "Recovered extension override" };
+          });
+        },
+      });
+      streamMocks.streamSimple.mockImplementation((model, context) => {
+        expect(context.systemPrompt).toBe("Recovered extension override");
+        return createAssistantResultStream(createAssistant(model, "Recovered"));
+      });
+      expect(await recovering.session[agentSessionResumeDurable]()).toBe(true);
+      expect(observed).toHaveBeenCalledWith(expect.objectContaining({ phase: "tools" }));
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(streamMocks.streamSimple).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
 it("does not adopt another run's cursor or a fork's copied live computation", async () => {
   await withSessionState("native-durable-identity", async ({ state, scope }) => {
     await withSelectedTranscriptReader(scope, async () => {
